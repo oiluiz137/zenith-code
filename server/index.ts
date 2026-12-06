@@ -24,6 +24,7 @@ import fsSync from "node:fs";
 import { listHooks } from "./hooks.ts";
 import { runtimeInfo, listLocalModels, listLocalModelsDetailed, removeLocalModel, gpuInfo } from "./native.ts";
 import { strataStatus, setStrataMode } from "./strata.ts";
+import { fluxStatus, startInstall, startTune, startFlux, stopFlux, setFluxProvider } from "./flux.ts";
 import { parseModelSource, listGguf, machineFit, listDownloads, startDownload, cancelDownload, clearFinished } from "./downloads.ts";
 import { ensureServers, reloadServers, mcpStatus, mcpConfigForUi, mergeMasked, saveProjectServer, deleteProjectServer, readProjectConfig, type ServerConfig } from "./mcp.ts";
 import { pickFolder, gitStatus, gitDiff, startJob, listJobs, stopJob } from "./workspace.ts";
@@ -251,6 +252,27 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       if (r.error) return send(res, 400, { error: r.error });
       saveSettings(r.settings);
       return send(res, 200, { ok: true });
+    }
+  }
+  // Zenith Flux: motor local para CPU, gráficos integrados e RAM (gerencia um llama-server do llama.cpp).
+  if (p === "/api/flux" && method === "GET") return send(res, 200, fluxStatus());
+  if (p.startsWith("/api/flux/") && method === "POST") {
+    const body = await readBody(req);
+    try {
+      if (p === "/api/flux/install") return send(res, 200, startInstall(body.kind === "vulkan" ? "vulkan" : "cpu"));
+      if (p === "/api/flux/tune") return send(res, 200, startTune(String(body.model ?? "")));
+      if (p === "/api/flux/start") {
+        const r = await startFlux(String(body.model ?? ""), String(body.profile ?? "equilibrado"));
+        saveSettings(setFluxProvider(getSettings(), r.port));
+        return send(res, 200, r);
+      }
+      if (p === "/api/flux/stop") {
+        stopFlux();
+        saveSettings(setFluxProvider(getSettings(), null));
+        return send(res, 200, { ok: true });
+      }
+    } catch (e) {
+      return send(res, 400, { error: (e as Error).message });
     }
   }
   // Modelos locais instalados: listar com tamanho e remover (apaga o .gguf de models/).

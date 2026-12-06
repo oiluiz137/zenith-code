@@ -118,6 +118,19 @@ export interface StrataStatus {
   probe: { reachable: boolean; models: string[]; error?: string };
   install: string;
 }
+export interface FluxTuneRow { id: string; label: string; backend: "cpu" | "vulkan"; threads: number; ppTps: number; tgTps: number; seconds: number }
+export interface FluxStatus {
+  tag: string;
+  downloadSupported: boolean;
+  builds: { cpu: { installed: boolean; mb: number }; vulkan: { installed: boolean; mb: number } };
+  install: { kind: "cpu" | "vulkan"; status: "running" | "done" | "error"; received: number; total: number; error?: string } | null;
+  running: { model: string; profile: string; backend: string; port: number; startedAt: number; log: string[] } | null;
+  tune: { model: string; status: "running" | "done" | "error"; step: string; rows: FluxTuneRow[]; best?: string; error?: string } | null;
+  models: { name: string; sizeGb: number; moe: boolean; experts: number; readMBs: number | null; coldLoadSeconds: number; tune: { rows: FluxTuneRow[]; best: string; at: number } | null }[];
+  profiles: { id: string; label: string; backend: "cpu" | "vulkan"; ctx: number; note: string }[];
+  threads: number;
+  ramGb: number;
+}
 export interface DownloadJob { id: string; repo: string; file: string; name: string; received: number; total: number; speed: number; status: "running" | "done" | "error" | "canceled"; error?: string; startedAt: number }
 export interface ModelInspection { repo: string; file: string | null; files: { path: string; size: number }[]; fit: { ramGb: number; freeDiskGb: number }; installed: string[] }
 export interface McpServerStatus { name: string; kind: "stdio" | "http"; origin: "projeto" | "plugin"; tools: string[]; error?: string }
@@ -197,6 +210,11 @@ export const api = {
   inspectModel: (source: string) => call<ModelInspection>("POST", "/api/model-downloads/inspect", { source }),
   strata: () => call<StrataStatus>("GET", "/api/strata"),
   setStrata: (enabled: boolean, baseUrl?: string) => call<{ ok: boolean }>("POST", "/api/strata", { enabled, baseUrl }),
+  flux: () => call<FluxStatus>("GET", "/api/flux"),
+  fluxInstall: (kind: "cpu" | "vulkan") => call<unknown>("POST", "/api/flux/install", { kind }),
+  fluxTune: (model: string) => call<unknown>("POST", "/api/flux/tune", { model }),
+  fluxStart: (model: string, profile: string) => call<unknown>("POST", "/api/flux/start", { model, profile }),
+  fluxStop: () => call<unknown>("POST", "/api/flux/stop", {}),
   localModels: () => call<{ name: string; size: number; loaded: boolean }[]>("GET", "/api/local-models"),
   removeLocalModel: (name: string) => call<{ ok: boolean }>("DELETE", `/api/local-models/${encodeURIComponent(name)}`),
   modelDownloads: () => call<DownloadJob[]>("GET", "/api/model-downloads"),

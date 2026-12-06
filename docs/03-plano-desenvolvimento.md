@@ -242,7 +242,7 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
   - Esta máquina de desenvolvimento não é elegível, então a parte de controle (item 6) só terá teste contra servidor imitado.
 - **Tamanho:** M (itens 1 a 7); P e exploratório (item 8).
 
-### Passo 7C — Zenith Flux, motor próprio para CPU e gráficos integrados (extensão do 7B; **plano, nada implementado**)
+### Passo 7C — Zenith Flux, motor próprio para CPU e gráficos integrados (extensão do 7B; **motor implementado e medido em 2026-12-06, ver "Resultados medidos" abaixo**)
 - **Objetivo:** rodar **modelos grandes (MoE) em máquinas comuns** (CPU + gráficos integrados, 16 GB de RAM, SSD) com velocidade que dê para usar. Fica **na mesma aba "Modo Strata"**, como segundo motor ao lado do Strata externo, com as mesmas funções (diagnóstico, "o que cabe", conexão, teste, controle). O Strata externo não atende esta máquina (exige RTX, Radeon, Arc no Linux ou Apple Silicon); o Zenith Flux cobre o resto. **Não é afiliado ao projeto Strata**; as ideias públicas dele (MIT) são citadas. O nome é próprio (Zenith Flux) justamente para não se passar pelo Strata.
 - **Ponto de partida honesto (pesquisado em 2026-12-06, nada medido por nós):**
   - O llama.cpp principal já tem o que o conceito pede: `--n-cpu-moe N` / `--cpu-moe` / `-ot "exps=CPU"` (especialistas na CPU, o resto na placa), `mmap` (modelo maior que a RAM lido do SSD sob demanda), decodificação especulativa com modelo rascunho, backend **Vulkan** com binário pronto para Windows x64, e um `llama-server` compatível com a API da OpenAI.
@@ -266,6 +266,23 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
   6. **Empacotamento:** binário baixado sob demanda (não vai no instalador, que já tem ~330 MB), com tela de progresso e retomada, como o download de modelos.
 - **Riscos:** Vulkan integrado instável (mitigação: modo só CPU como padrão seguro e teste de sanidade com resposta conhecida antes de liberar a GPU); SSD lento ou cheio e desgaste por leitura constante; superaquecimento em notebook; versões do llama.cpp que mudam flags (mitigação: versão fixa e teste de fumaça); modelos com licença própria (o app não distribui modelos); confusão com o Strata (por isso o nome próprio e a nota de não afiliação).
 - **Aceite:** (a) tabela de medidas reais da fase 1 publicada no repositório, com o comando e a máquina; (b) com o motor ligado, um MoE grande responde no chat e chama uma ferramenta nesta máquina, na velocidade definida como aceitável, ou o app mostra claramente que não alcança; (c) desligar o motor devolve a memória; (d) testes automatizados do sidecar e do auto-ajuste passam; (e) nenhuma alegação de velocidade na documentação sem medida.
+- **Resultados medidos (2026-12-06; i5-1135G7, 4C/8T, 15,8 GB DDR4-3200, Iris Xe, Windows 11; llama.cpp b13033, `llama-bench`, Q4_K_M):**
+
+  | Modelo | Motor | Leitura do prompt (tok/s) | Geração (tok/s) |
+  |---|---|---:|---:|
+  | Qwen3-4B (denso) | CPU 8 threads | 76 | 12,9 |
+  | Qwen3-8B (denso) | CPU 4 threads | 30–42 | 6,9–7,7 |
+  | Qwen3-8B (denso) | Vulkan | 54 | 3,3 |
+  | LFM2-8B-A1B (MoE, 8,3B total, ~1B ativo) | CPU 4 threads | 84 | 30,5 |
+  | LFM2-8B-A1B | **CPU 8 threads** | **116** | **34,7** |
+  | LFM2-8B-A1B | Vulkan | 86 | 23,8 |
+
+  - Pelo servidor do Flux (perfil Equilibrado, CPU), o LFM2-8B-A1B deu **30,8 tok/s** de geração e 64,6 de leitura do prompt, com carga de 12,3 s a partir do SSD. Meta do usuário: **30 a 60 tok/s** de geração (sem contar a carga inicial). **A faixa baixa foi atingida; 60 não.**
+  - A geração é limitada pela largura de banda da RAM (~35–38 GB/s efetivos de 51,2 de pico): o teto é aproximadamente essa banda dividida pelos bytes lidos por token. Por isso o MoE com poucos parâmetros ativos é muitas vezes mais rápido que um denso do mesmo tamanho em disco. A iGPU acelera a leitura do prompt nos densos, mas **piora a geração** (aqui, nos dois tipos de modelo); o padrão seguro é a CPU.
+  - **Carga lenta tem causa de disco, não de flag:** a pasta de modelos em `E:` é um HD USB de 5400 rpm (~62 MB/s medidos); o `C:` é NVMe. Com o arquivo em cache o Qwen3-4B sobe em ~3 s, e `-fit`, `--no-warmup` e `-lm mmap` não mudaram isso. O painel agora mede a leitura do disco do modelo e avisa quando o primeiro carregamento passa de ~20 s. A variável `ZENITH_MODELS_EXTRA` deixa o Flux ler uma pasta extra (ex.: no SSD) sem mover os modelos existentes.
+  - **Qualidade não avaliada:** só velocidade foi medida. Numa pergunta de teste o LFM2 errou o significado de "MoE", sinal de que ~1B ativo pode ser fraco para agente e ferramentas; precisa de teste de tarefa antes de ser recomendado.
+  - **Ainda não medido:** `--n-cpu-moe`/`--cpu-moe` com offload parcial, KV em q8_0, decodificação especulativa, quantizações menores (Q4_0, Q3), modelos MoE maiores (gpt-oss-20b, Qwen3-30B-A3B; estimativas em ~18–20 tok/s por conta de banda, **sem medição**), o caminho de modelo maior que a RAM, e um segundo carregamento com cache.
+  - **Próximas fases:** testar as otimizações acima buscando 60 tok/s; manter o motor residente entre conversas e pré-aquecer o cache de arquivo para reduzir a carga; avaliar qualidade em tarefas de agente.
 - **Tamanho:** G (a fase 1 sozinha é P e decide se o resto vale).
 
 ### Passo 8 — Parâmetros, contagem de tokens e estilos

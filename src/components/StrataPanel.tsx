@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type StrataStatus } from "../api";
+import { FluxPanel } from "./FluxPanel";
 
 const SUPPORT = { compativel: ["ok-text", "Compatível"], experimental: ["warn-text", "Experimental"], nao_compativel: ["error-text", "Não compatível"] } as const;
 const FIT = { cabe: ["ok-text", "cabe"], apertado: ["warn-text", "apertado"], nao_cabe: ["error-text", "não cabe"] } as const;
@@ -29,10 +30,21 @@ export function StrataPanel({ onChanged }: { onChanged: () => void }) {
     }
   }
 
+  const [engine, setEngine] = useState<"strata" | "flux" | null>(null);
   if (!st) return <div className="card"><p className="muted">{msg?.text ?? "Lendo o hardware…"}</p></div>;
   const [cls, label] = SUPPORT[st.diagnosis.support];
+  // Sem GPU compatível com o Strata, o motor útil é o Zenith Flux (CPU, gráficos integrados e RAM).
+  const active = engine ?? (st.diagnosis.support === "nao_compativel" ? "flux" : "strata");
+  const picker = (
+    <div className="seg" role="group" aria-label="Motor">
+      <button className={`btn sm ${active === "strata" ? "primary" : ""}`} aria-pressed={active === "strata"} onClick={() => setEngine("strata")}>Strata (externo)</button>
+      <button className={`btn sm ${active === "flux" ? "primary" : ""}`} aria-pressed={active === "flux"} onClick={() => setEngine("flux")}>Zenith Flux (CPU e gráficos integrados)</button>
+    </div>
+  );
+  if (active === "flux") return <><div className="card">{picker}<p className="hint">Seu hardware: <span className={cls}>{label}</span> para o Strata. O Zenith Flux funciona em qualquer computador.</p></div><FluxPanel onChanged={onChanged} /></>;
   return (
     <div className="card">
+      {picker}
       <h3><span>Modo Strata</span></h3>
       <p className="hint">O <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noreferrer">Strata</a> é um motor de inferência externo para GPUs de consumo (NVIDIA RTX, AMD Radeon, Intel Arc no Linux e Apple Silicon). Ele roda como servidor neste computador e o Zenith conversa com ele como com qualquer provedor. Nada é instalado ou executado por aqui.</p>
 
