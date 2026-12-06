@@ -33,9 +33,11 @@ const VERBS: Record<string, [string, string, string]> = {
   list_dir: ["listou", "pasta", "pastas"],
   search_text: ["pesquisou código", "", ""],
   load_skill: ["carregou", "skill", "skills"],
+  search_project: ["buscou no projeto", "", ""],
   analyze_csv: ["analisou", "tabela", "tabelas"],
   remember: ["guardou", "fato na memória", "fatos na memória"],
   delegate_task: ["delegou", "tarefa a um subagente", "tarefas a subagentes"],
+  update_tasks: ["atualizou", "lista de tarefas", "listas de tarefas"],
 };
 
 /** "Leu 2 arquivos, executou 1 comando" a partir dos nomes das ferramentas usadas. */
@@ -204,13 +206,14 @@ export function AssistantMessage({ m, results, edits = [], onEditsChanged, onNot
       {thinking && <Thinking text={thinking} />}
       {answer ? <div className="body"><Markdown text={linkCitations(answer)} /></div> : null}
       {artifacts.map((html, i) => {
-        const title = /<title>(.*?)<\/title>/i.exec(html)?.[1] ?? `Página HTML ${artifacts.length > 1 ? i + 1 : ""}`;
+        const isSvg = /^\s*<svg/i.test(html);
+        const title = /<title>(.*?)<\/title>/i.exec(html)?.[1] ?? `${isSvg ? "Imagem SVG" : "Página HTML"}${artifacts.length > 1 ? " " + (i + 1) : ""}`;
         return (
           <button key={i} className="artifact-card" onClick={() => onPreview(html)}>
             <span className="artifact-icon"><Icon name="code" size={18} /></span>
             <span className="grow">
               <strong>{title}</strong>
-              <small>HTML · clique para abrir a pré-visualização</small>
+              <small>{isSvg ? "SVG" : "HTML"} · clique para abrir, editar e guardar versões</small>
             </span>
             <span className="btn">Abrir</span>
           </button>

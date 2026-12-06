@@ -6,7 +6,7 @@ import { Icon, type IconName } from "./Icons";
 export type Mode = "chat" | "code";
 export type View = "chat" | "projects" | "settings" | "automations" | "agents" | "artifacts";
 
-type NavAction = "new" | "search" | "projects" | "artifacts" | "automations" | "plugins";
+type NavAction = "new" | "search" | "projects" | "artifacts" | "automations" | "agents" | "plugins";
 
 interface Props {
   mode: Mode;
@@ -72,12 +72,14 @@ export function Sidebar(p: Props) {
     ...(p.mode === "chat" ? [{ label: "Projetos", icon: "folder" as IconName, action: "projects" as NavAction }] : []),
     { label: "Artefatos", icon: "artifacts", action: "artifacts" },
     { label: "Agendados", icon: "clock", action: "automations" },
+    { label: "Subagentes", icon: "users", action: "agents" },
     { label: "Plugins", icon: "puzzle", action: "plugins" },
   ];
   const activeNav: Partial<Record<NavAction, boolean>> = {
     projects: p.view === "projects",
     artifacts: p.view === "artifacts",
     automations: p.view === "automations",
+    agents: p.view === "agents",
   };
 
   const groups: [string, Conversation[]][] =

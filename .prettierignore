@@ -1,0 +1,13 @@
+dist
+dist-server
+release
+node_modules
+temporario
+.zenith-data
+workspace
+installer
+docs
+skills
+prompts
+models
+package-lock.json

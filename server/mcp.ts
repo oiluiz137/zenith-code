@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type { ToolSpec } from "./types.ts";
+import { pluginMcpServers } from "./plugins.ts";
 
 interface ServerConfig {
   command: string;
@@ -19,6 +20,8 @@ interface Connection {
   pending: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>;
   nextId: number;
   tools: ToolSpec[];
+  /** Texto de instruções que o servidor devolve no initialize (campo instructions). */
+  instructions?: string;
   error?: string;
 }
 
@@ -27,12 +30,16 @@ let loadedFor = "";
 
 function readConfig(workspace: string): Record<string, ServerConfig> {
   const file = path.join(workspace, ".zenith", "mcp.json");
-  if (!fs.existsSync(file)) return {};
-  try {
-    return (JSON.parse(fs.readFileSync(file, "utf8")).servers ?? {}) as Record<string, ServerConfig>;
-  } catch {
-    return {};
+  let own: Record<string, ServerConfig> = {};
+  if (fs.existsSync(file)) {
+    try {
+      own = (JSON.parse(fs.readFileSync(file, "utf8")).servers ?? {}) as Record<string, ServerConfig>;
+    } catch {
+      own = {};
+    }
   }
+  // Servidores dos plugins ligados (nome "plugin-servidor"); os do projeto têm prioridade.
+  return { ...pluginMcpServers(), ...own };
 }
 
 function request(conn: Connection, method: string, params: unknown, timeoutMs = 15000): Promise<any> {
@@ -87,11 +94,12 @@ async function start(name: string, cfg: ServerConfig): Promise<Connection> {
   proc.on("exit", () => {
     conn.error ??= "servidor encerrou";
   });
-  await request(conn, "initialize", {
+  const init = await request(conn, "initialize", {
     protocolVersion: "2024-11-05",
     capabilities: {},
     clientInfo: { name: "zenith-code", version: "1.0.0" },
   });
+  if (typeof init?.instructions === "string" && init.instructions.trim()) conn.instructions = init.instructions.trim().slice(0, 4000);
   proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
   const listed = await request(conn, "tools/list", {});
   conn.tools = (listed.tools ?? []).map((t: any) => ({
@@ -105,7 +113,7 @@ async function start(name: string, cfg: ServerConfig): Promise<Connection> {
 /** Conecta aos servidores configurados (uma vez por pasta de trabalho). */
 export async function ensureServers(workspace: string): Promise<void> {
   if (loadedFor === workspace) return;
-  for (const c of connections.values()) c.proc.kill();
+  for (const c of connections.values()) c.proc?.kill();
   connections.clear();
   for (const [name, cfg] of Object.entries(readConfig(workspace))) {
     try {
@@ -119,6 +127,11 @@ export async function ensureServers(workspace: string): Promise<void> {
 
 export function mcpTools(): ToolSpec[] {
   return [...connections.values()].flatMap((c) => c.tools);
+}
+
+/** Instruções que os servidores MCP conectados pedem para o modelo seguir. */
+export function mcpInstructions(): string {
+  return [...connections.values()].filter((c) => c.instructions).map((c) => `[${c.name}] ${c.instructions}`).join("\n\n");
 }
 
 export function mcpStatus(): { name: string; tools: string[]; error?: string }[] {

@@ -1,6 +1,40 @@
 // Cliente da API local do Zenith Code 1.0.
 import type { Conversation, Mode, ProviderConfig, Settings, StoredMessage, StreamEvent } from "../server/types";
 
+export interface ContextData {
+  limit: number;
+  used: number;
+  exact: boolean;
+  /** Reserva do fim da janela para compactar. */
+  buffer: number;
+  /** Com used >= compactAt o Zenith compacta antes de responder. */
+  compactAt: number;
+  provider: string;
+  autoCompact: boolean;
+  categories: { key: string; label: string; tokens: number }[];
+}
+
+export interface PluginInfo {
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  skills: string[];
+  agents: string[];
+  mcpServers: string[];
+}
+
+export interface PluginInspection {
+  stageId: string;
+  manifest: { name: string; version: string; description: string };
+  skills: string[];
+  agents: string[];
+  mcpServers: { name: string; command: string }[];
+  findings: { level: "info" | "warn"; text: string }[];
+  files: number;
+  bytes: number;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -89,20 +123,37 @@ export const api = {
       "GET", `/api/git/status${conversationId ? `?conversationId=${conversationId}` : ""}`),
   gitDiff: (path: string, conversationId?: string) =>
     call<{ ok: boolean; diff: string }>("GET", `/api/git/diff?path=${encodeURIComponent(path)}${conversationId ? `&conversationId=${conversationId}` : ""}`),
-  context: (conversationId: string) =>
-    call<{ limit: number; used: number; exact?: boolean; categories: { label: string; tokens: number }[] }>("GET", `/api/context?conversationId=${conversationId}`),
+  context: (conversationId: string, providerId?: string, toolFlags?: { web: boolean; mcp: boolean; skills: boolean; exec: boolean }) =>
+    call<ContextData>("GET", `/api/context?conversationId=${conversationId}${providerId ? `&providerId=${encodeURIComponent(providerId)}` : ""}${toolFlags ? `&flags=${encodeURIComponent(JSON.stringify(toolFlags))}` : ""}`),
   jobs: () => call<{ id: string; command: string; cwd: string; status: string; output: string; startedAt: number }[]>("GET", "/api/jobs"),
   startJob: (command: string, conversationId?: string) => call<{ id: string }>("POST", "/api/jobs", { command, conversationId }),
   stopJob: (id: string) => call<{ ok: boolean }>("POST", `/api/jobs/${id}/stop`),
   getConversation: (id: string) => call<{ conversation: Conversation; messages: StoredMessage[] }>("GET", `/api/conversations/${id}`),
-  updateConversation: (id: string, patch: { title?: string; pinned?: boolean; projectId?: string | null; folder?: string | null }) => call<Conversation>("PATCH", `/api/conversations/${id}`, patch),
+  extractDocument: (name: string, data: string) => call<{ text: string }>("POST", "/api/extract", { name, data }),
+  mentionSearch: (q: string, conversationId?: string) => call<string[]>("GET", `/api/mention-search?q=${encodeURIComponent(q)}${conversationId ? `&conversationId=${conversationId}` : ""}`),
+  updateConversation: (id: string, patch: { title?: string; pinned?: boolean; projectId?: string | null; folder?: string | null; style?: string | null }) => call<Conversation>("PATCH", `/api/conversations/${id}`, patch),
   deleteConversation: (id: string) => call<{ ok: boolean }>("DELETE", `/api/conversations/${id}`),
+  plugins: () => call<PluginInfo[]>("GET", "/api/plugins"),
+  inspectPlugin: (source: string) => call<PluginInspection>("POST", "/api/plugins/inspect", { source }),
+  installPlugin: (stageId: string) => call<{ name: string }>("POST", "/api/plugins/install", { stageId }),
+  cancelPlugin: (stageId: string) => call<{ ok: boolean }>("DELETE", `/api/plugins/stage/${stageId}`),
+  setPlugin: (name: string, enabled: boolean) => call<{ ok: boolean }>("PATCH", `/api/plugins/${name}`, { enabled }),
+  removePlugin: (name: string) => call<{ ok: boolean }>("DELETE", `/api/plugins/${name}`),
+  agents: () => call<{ name: string; description: string; tools: string[]; canWrite: boolean; origin: "projeto" | "app" }[]>("GET", "/api/agents"),
+  agentFile: (name: string) => call<{ content: string; origin: "projeto" | "app" }>("GET", `/api/agents/${encodeURIComponent(name)}`),
+  saveAgent: (name: string, content: string) => call<{ ok: boolean }>("PUT", `/api/agents/${encodeURIComponent(name)}`, { content }),
+  deleteAgent: (name: string) => call<{ ok: boolean }>("DELETE", `/api/agents/${encodeURIComponent(name)}`),
+  tasks: (conversationId: string) => call<{ content: string; status: "pending" | "in_progress" | "completed" }[]>("GET", `/api/tasks?conversationId=${conversationId}`),
   skillFile: (name: string) => call<{ content: string; origin: "projeto" | "app" }>("GET", `/api/skills/${encodeURIComponent(name)}`),
   saveSkill: (name: string, content: string) => call<{ ok: boolean }>("PUT", `/api/skills/${encodeURIComponent(name)}`, { content }),
   deleteSkill: (name: string) => call<{ ok: boolean }>("DELETE", `/api/skills/${encodeURIComponent(name)}`),
   gitInfo: (conversationId?: string) => call<GitInfoData>("GET", `/api/git/info${conversationId ? `?conversationId=${conversationId}` : ""}`),
   gitLog: (conversationId?: string) => call<{ hash: string; subject: string; author: string; when: string }[]>("GET", `/api/git/log${conversationId ? `?conversationId=${conversationId}` : ""}`),
   gitAction: (action: "init" | "branch" | "switch" | "commit" | "push" | "pr" | "suggest", body: Record<string, unknown>) => call<{ ok?: boolean; message: string }>("POST", `/api/git/${action}`, body),
+  termStart: (conversationId: string | null) => call<{ id: string; cwd: string }>("POST", "/api/term/start", { conversationId }),
+  termOutput: (id: string, since: number) => call<{ text: string; next: number; alive: boolean; code: number | null }>("GET", `/api/term/${id}/output?since=${since}`),
+  termInput: (id: string, text: string) => call<{ ok: boolean }>("POST", `/api/term/${id}/input`, { text }),
+  termKill: (id: string) => call<{ ok: boolean }>("POST", `/api/term/${id}/kill`, {}),
   jailbreakText: () => call<{ text: string }>("GET", "/api/jailbreak"),
   modelsDir: (open = false) => call<{ path: string }>(open ? "POST" : "GET", "/api/models-dir"),
   edits: (conversationId: string) => call<AgentEdit[]>("GET", `/api/edits?conversationId=${encodeURIComponent(conversationId)}`),
@@ -127,8 +178,10 @@ export const api = {
   memory: () => call<{ content: string }>("GET", "/api/memory"),
   saveMemory: (content: string) => call<{ ok: boolean }>("PUT", "/api/memory", { content }),
   mcp: () => call<{ name: string; tools: string[]; error?: string }[]>("GET", "/api/mcp"),
-  files: (path = "") => call<{ workspace: string; entries: { name: string; dir: boolean; path: string }[] }>("GET", `/api/files?path=${encodeURIComponent(path)}`),
-  file: (path: string) => call<{ path: string; content: string }>("GET", `/api/file?path=${encodeURIComponent(path)}`),
+  files: (path = "", conversationId?: string) => call<{ workspace: string; entries: { name: string; dir: boolean; path: string }[] }>("GET", `/api/files?path=${encodeURIComponent(path)}${conversationId ? `&conversationId=${conversationId}` : ""}`),
+  file: (path: string, conversationId?: string) => call<{ path: string; content: string; mtime?: number }>("GET", `/api/file?path=${encodeURIComponent(path)}${conversationId ? `&conversationId=${conversationId}` : ""}`),
+  saveFile: (path: string, content: string, conversationId?: string, expectedMtime?: number) => call<{ ok: boolean; mtime: number }>("PUT", "/api/file", { path, content, conversationId, expectedMtime }),
+  symbols: (name: string, from?: string, conversationId?: string) => call<{ path: string; line: number; text: string; kind: string }[]>("GET", `/api/symbols?name=${encodeURIComponent(name)}&from=${encodeURIComponent(from ?? "")}${conversationId ? `&conversationId=${conversationId}` : ""}`),
   checkpoints: () => call<{ id: string; relPath: string; createdAt: number }[]>("GET", "/api/checkpoints"),
   runtime: () => call<{ gpu: string | false; model: string | null; loaded: boolean }>("GET", "/api/runtime"),
   projects: () => call<Project[]>("GET", "/api/projects"),

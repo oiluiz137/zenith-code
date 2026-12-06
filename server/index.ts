@@ -3,7 +3,6 @@ import http from "node:http";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   getKv, setKv,
   createConversation, deleteConversation, getConversation, getSettings, listConversations,
@@ -13,7 +12,9 @@ import {
   listConversationCheckpoints, getCheckpoint, setCheckpointStatus, branchConversation,
 } from "./store.ts";
 import { lineDiff, toHunks, revertHunks } from "./diff.ts";
-import { runTurn, memoryPath, memoryText, systemPrompt, jailbreakText } from "./agent.ts";
+import { findDefinitions } from "./symbols.ts";
+import { startTerminal, readTerminal, writeTerminal, killTerminal, killAllTerminals } from "./terminal.ts";
+import { runTurn, memoryPath, memoryText, jailbreakText, contextReport } from "./agent.ts";
 import { conversationFolder } from "./store.ts";
 import { listModels, getModelTiers, streamChat } from "./providers.ts";
 import { gitInfo, gitLog, gitInit, gitCreateBranch, gitSwitch, gitCommit, gitPush, gitPr, gitChangeSummary } from "./git.ts";
@@ -21,14 +22,19 @@ import { resolvePermission, type Decision } from "./permissions.ts";
 import { resolveInside, runCommand } from "./tools.ts";
 import fsSync from "node:fs";
 import { listHooks } from "./hooks.ts";
-import { runtimeInfo, countTokens, CONTEXT_SIZE } from "./native.ts";
+import { runtimeInfo } from "./native.ts";
 import { ensureServers, mcpStatus } from "./mcp.ts";
-import { pickFolder, gitStatus, gitDiff, startJob, listJobs, stopJob, contextCategories } from "./workspace.ts";
-import { protectSecret, revealSecret, SECRETS_SUPPORTED } from "./secrets.ts";
+import { pickFolder, gitStatus, gitDiff, startJob, listJobs, stopJob } from "./workspace.ts";
+import { protectSecret, revealSecret } from "./secrets.ts";
 import { startBatch, getBatch, listBatches } from "./batch.ts";
 import { loadSkills, readSkillFile, writeProjectSkill, deleteProjectSkill } from "./skills.ts";
 import { listTasks, createTask, updateTask, deleteTask, runTask, startScheduler } from "./schedule.ts";
 import type { Mode, ProviderConfig, Settings } from "./types.ts";
+import { isStyle } from "./types.ts";
+import { findFiles } from "./mentions.ts";
+import { isDocument, extractDocument } from "./documents.ts";
+import { listPlugins, inspectSource, installStaged, cancelStaged, setPluginEnabled, removePlugin } from "./plugins.ts";
+import { loadAgents, readAgentFile, writeAgent, deleteAgent, agentTools, agentCanWrite } from "./subagents.ts";
 
 const PORT = Number(process.env.ZENITH_PORT ?? 5178);
 const HOST = "127.0.0.1";
@@ -52,6 +58,8 @@ const MIME: Record<string, string> = {
   ".png": "image/png",
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".woff": "font/woff",
 };
 
 function maskSettings(s: Settings) {
@@ -112,7 +120,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (method === "GET") return send(res, 200, { conversation: conv, messages: listMessages(id) });
     if (method === "PATCH") {
       const body = await readBody(req);
-      updateConversation(id, { title: body.title, pinned: body.pinned, folder: body.folder !== undefined ? body.folder || null : undefined });
+      updateConversation(id, { title: body.title, pinned: body.pinned, folder: body.folder !== undefined ? body.folder || null : undefined, style: body.style !== undefined ? (isStyle(body.style) ? body.style : null) : undefined });
       if (body.projectId !== undefined) setConversationProject(id, body.projectId || null);
       return send(res, 200, getConversation(id));
     }
@@ -143,6 +151,54 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return err ? send(res, 400, { error: err }) : send(res, 200, { ok: true });
     }
     if (method === "DELETE") return send(res, deleteProjectSkill(ws, name) ? 200 : 404, { ok: true });
+  }
+  // Plugins: inspecionar (gera o relatório), instalar o pacote inspecionado, ligar/desligar e remover.
+  if (method === "GET" && p === "/api/plugins") return send(res, 200, listPlugins());
+  if (method === "POST" && p === "/api/plugins/inspect") {
+    try {
+      return send(res, 200, await inspectSource(String((await readBody(req)).source ?? "")));
+    } catch (err) {
+      return send(res, 400, { error: (err as Error).message });
+    }
+  }
+  if (method === "POST" && p === "/api/plugins/install") {
+    try {
+      return send(res, 201, installStaged(String((await readBody(req)).stageId ?? "")));
+    } catch (err) {
+      return send(res, 400, { error: (err as Error).message });
+    }
+  }
+  const stageMatch = /^\/api\/plugins\/stage\/([0-9a-f-]{36})$/.exec(p);
+  if (stageMatch && method === "DELETE") {
+    cancelStaged(stageMatch[1]);
+    return send(res, 200, { ok: true });
+  }
+  const pluginMatch = /^\/api\/plugins\/([a-z0-9-]+)$/.exec(p);
+  if (pluginMatch) {
+    if (method === "PATCH") return send(res, 200, { ok: setPluginEnabled(pluginMatch[1], !!(await readBody(req)).enabled) });
+    if (method === "DELETE") return send(res, removePlugin(pluginMatch[1]) ? 200 : 404, { ok: true });
+  }
+  // Subagentes em Markdown (.zenith/agents/<nome>.md no projeto, mais os que vêm com o app).
+  if (method === "GET" && p === "/api/agents") {
+    return send(res, 200, loadAgents(getSettings().workspace).map((a) => ({ name: a.name, description: a.description, tools: agentTools(a), canWrite: agentCanWrite(a), origin: a.origin })));
+  }
+  const agentMatch = /^\/api\/agents\/([^/]+)$/.exec(p);
+  if (agentMatch) {
+    const name = decodeURIComponent(agentMatch[1]);
+    const ws = getSettings().workspace;
+    if (method === "GET") {
+      const a = readAgentFile(ws, name);
+      return a ? send(res, 200, a) : send(res, 404, { error: "Subagente não encontrado." });
+    }
+    if (method === "PUT") {
+      const err = writeAgent(ws, name, String((await readBody(req)).content ?? ""));
+      return err ? send(res, 400, { error: err }) : send(res, 200, { ok: true });
+    }
+    if (method === "DELETE") return send(res, deleteAgent(ws, name) ? 200 : 404, { ok: true });
+  }
+  // Lista de tarefas que o agente mantém na conversa (ferramenta update_tasks).
+  if (method === "GET" && p === "/api/tasks") {
+    return send(res, 200, getKv(`tasks:${url.searchParams.get("conversationId") ?? ""}`, []));
   }
   if (method === "GET" && p === "/api/artifacts") return send(res, 200, listArtifactMessages());
 
@@ -241,6 +297,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       "cache-control": "no-cache",
       connection: "keep-alive",
     });
+    res.flushHeaders(); // o cliente recebe os cabeçalhos já; o modelo local pode levar minutos para o primeiro trecho
     const controller = new AbortController();
     res.on("close", () => {
       if (!res.writableEnded) controller.abort();
@@ -428,11 +485,13 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   }
 
   if (method === "GET" && p === "/api/context") {
-    const conv = url.searchParams.get("conversationId") ?? "";
-    const settings = getSettings();
-    const skills = loadSkills(settings.workspace);
-    const msgs = conv ? listMessages(conv) : [];
-    return send(res, 200, contextCategories(msgs, systemPrompt(settings, settings.mode, skills), countTokens, CONTEXT_SIZE));
+    let toolFlags: Record<string, boolean> | undefined;
+    try {
+      toolFlags = JSON.parse(url.searchParams.get("flags") ?? "null") ?? undefined;
+    } catch {
+      /* sem filtros */
+    }
+    return send(res, 200, await contextReport(url.searchParams.get("conversationId") ?? "", { providerId: url.searchParams.get("providerId") ?? undefined, toolFlags: toolFlags as any }));
   }
 
   if (method === "GET" && p === "/api/jobs") return send(res, 200, listJobs());
@@ -449,32 +508,63 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     return send(res, 200, mcpStatus());
   }
 
-  if (method === "GET" && p === "/api/file") {
-    const ws = getSettings().workspace;
+  // Arquivos da pasta de trabalho da conversa (ou a pasta padrão): listar, ler, gravar e achar definições.
+  // Extrai o texto de um PDF, DOCX ou XLSX enviado (em base64) para virar anexo da mensagem.
+  if (method === "POST" && p === "/api/extract") {
+    const body = await readBody(req);
     try {
-      const file = resolveInside(ws, url.searchParams.get("path") ?? "");
-      const stat = fsSync.statSync(file);
-      if (stat.isDirectory() || stat.size > 300_000) return send(res, 400, { error: "Arquivo grande ou pasta." });
-      return send(res, 200, { path: url.searchParams.get("path"), content: fsSync.readFileSync(file, "utf8") });
+      const name = String(body.name ?? "");
+      if (!isDocument(name)) return send(res, 400, { error: "Só PDF, DOCX e XLSX." });
+      return send(res, 200, { text: await extractDocument(name, Buffer.from(String(body.data ?? ""), "base64")) });
     } catch (err) {
       return send(res, 400, { error: (err as Error).message });
     }
   }
-
-  if (method === "GET" && p === "/api/files") {
-    const ws = getSettings().workspace;
+  if (method === "GET" && p === "/api/mention-search") {
+    const conv = url.searchParams.get("conversationId");
+    const ws = (conv ? conversationFolder(conv) : null) ?? getSettings().workspace;
+    return send(res, 200, findFiles(ws, url.searchParams.get("q") ?? ""));
+  }
+  if (p === "/api/file" || p === "/api/files" || p === "/api/symbols") {
+    const body = method === "PUT" ? await readBody(req) : {};
+    const convId = url.searchParams.get("conversationId") ?? (body.conversationId ? String(body.conversationId) : null);
+    const ws = (convId ? conversationFolder(convId) : null) ?? getSettings().workspace;
     try {
-      const dir = resolveInside(ws, url.searchParams.get("path") ?? "");
-      const entries = fs.readdirSync(dir, { withFileTypes: true })
-        .filter((e) => !e.name.startsWith(".") && e.name !== "node_modules")
-        .map((e) => ({ name: e.name, dir: e.isDirectory(), path: path.relative(ws, path.join(dir, e.name)) }))
-        .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
-      return send(res, 200, { workspace: ws, entries });
+      if (method === "GET" && p === "/api/file") {
+        const rel = url.searchParams.get("path") ?? "";
+        const file = resolveInside(ws, rel);
+        const stat = fsSync.statSync(file);
+        if (stat.isDirectory() || stat.size > 1_000_000) return send(res, 400, { error: "Arquivo grande demais (limite de 1 MB) ou é uma pasta." });
+        const buf = fsSync.readFileSync(file);
+        if (buf.subarray(0, 4000).includes(0)) return send(res, 400, { error: "Este arquivo é binário e não pode ser aberto como texto." });
+        return send(res, 200, { path: rel, content: buf.toString("utf8"), mtime: stat.mtimeMs });
+      }
+      if (method === "PUT" && p === "/api/file") {
+        const rel = String(body.path ?? "");
+        const file = resolveInside(ws, rel);
+        if (typeof body.content !== "string") return send(res, 400, { error: "Conteúdo ausente." });
+        if (body.expectedMtime && fsSync.existsSync(file) && Math.abs(fsSync.statSync(file).mtimeMs - Number(body.expectedMtime)) > 1) {
+          return send(res, 409, { error: "O arquivo mudou no disco depois de aberto (talvez o agente o tenha editado). Recarregue antes de salvar." });
+        }
+        fsSync.mkdirSync(path.dirname(file), { recursive: true });
+        fsSync.writeFileSync(file, body.content, "utf8");
+        return send(res, 200, { ok: true, mtime: fsSync.statSync(file).mtimeMs });
+      }
+      if (method === "GET" && p === "/api/files") {
+        const dir = resolveInside(ws, url.searchParams.get("path") ?? "");
+        const entries = fs.readdirSync(dir, { withFileTypes: true })
+          .filter((e) => !e.name.startsWith(".") && e.name !== "node_modules")
+          .map((e) => ({ name: e.name, dir: e.isDirectory(), path: path.relative(ws, path.join(dir, e.name)) }))
+          .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+        return send(res, 200, { workspace: ws, entries });
+      }
+      if (method === "GET" && p === "/api/symbols") {
+        return send(res, 200, findDefinitions(ws, url.searchParams.get("name") ?? "", url.searchParams.get("from") ?? undefined));
+      }
     } catch (err) {
       return send(res, 400, { error: (err as Error).message });
     }
   }
-
   if (p === "/api/memory") {
     const ws = getSettings().workspace;
     const file = memoryPath(ws);
@@ -555,6 +645,31 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     return send(res, 200, { ok: true, message: `Desfeito: ${cp.relPath}${cp.existed ? "" : " (arquivo removido)"}` });
   }
 
+  // ---- Terminal interativo (sessão que fica aberta) ----
+  if (method === "POST" && p === "/api/term/start") {
+    const body = await readBody(req);
+    const conv = body.conversationId ? String(body.conversationId) : null;
+    const cwd = (conv ? conversationFolder(conv) : null) ?? getSettings().workspace;
+    if (!fsSync.existsSync(cwd)) return send(res, 400, { error: `Pasta não existe: ${cwd}` });
+    try {
+      return send(res, 200, { ...startTerminal(cwd), cwd });
+    } catch (e) {
+      return send(res, 429, { error: (e as Error).message });
+    }
+  }
+  const termMatch = /^\/api\/term\/([^/]+)\/(output|input|kill)$/.exec(p);
+  if (termMatch) {
+    const [, id, action] = termMatch;
+    if (action === "output" && method === "GET") {
+      const r = readTerminal(id, Number(url.searchParams.get("since") ?? 0));
+      return r ? send(res, 200, r) : send(res, 404, { error: "Terminal não encontrado." });
+    }
+    if (action === "input" && method === "POST") {
+      const body = await readBody(req);
+      return writeTerminal(id, String(body.text ?? "")) ? send(res, 200, { ok: true }) : send(res, 409, { error: "O terminal já foi encerrado." });
+    }
+    if (action === "kill" && method === "POST") return send(res, 200, { ok: killTerminal(id) });
+  }
   if (method === "POST" && p === "/api/terminal") {
     const body = await readBody(req);
     const settings = getSettings();
@@ -612,9 +727,18 @@ server.listen(PORT, HOST, () => {
   // Rodando dentro do app de desktop (utilityProcess do Electron): avisa a janela que está pronto.
   const parentPort = (process as unknown as { parentPort?: { postMessage: (m: unknown) => void } }).parentPort;
   parentPort?.postMessage({ type: "ready", port });
+  // O app de desktop avisa antes de fechar: encerra os terminais abertos (e o que rodava neles) junto.
+  (parentPort as unknown as { on?: (e: string, cb: (m: { data?: { type?: string } }) => void) => void } | undefined)?.on?.("message", (m) => {
+    if (m?.data?.type === "shutdown") {
+      killAllTerminals();
+      setTimeout(() => process.exit(0), 300);
+    }
+  });
 });
 
 server.on("error", (err) => {
   console.error(`Falha ao iniciar o servidor: ${err.message}`);
   process.exit(1);
 });
+
+process.on("exit", killAllTerminals);

@@ -13,52 +13,101 @@ Cada passo lista os IDs de função que entrega (`F...`) e os itens de interface
 - **Pareamento local:** o acesso remoto (passo 30) usa código de uso único na rede local, sem conta.
 - **Um só núcleo:** desktop, web, CLI e extensões usam o mesmo núcleo de agente. Nada é reimplementado por interface.
 
-## Decisões técnicas base (ADR-000)
+## Decisões técnicas reais (ADR-000, revisado)
 
-| Área | Escolha | Motivo |
-|---|---|---|
-| Shell desktop | **Electron** + Vite | Terminal (PTY), processos, automação de tela e instalação em Windows, macOS e Linux |
-| Linguagem | **TypeScript** (strict) em todo o projeto | Um idioma para UI, núcleo, plugins e extensões |
-| Servidor do núcleo | **Node.js** embutido no app e também executável sozinho | Permite o modo web, o modo CLI e o modo remoto com o mesmo código |
-| UI | **React** + Tailwind + Radix UI | Componentes acessíveis, sem aparência fixa |
-| Editor | **Monaco** | Mesmo motor do VS Code |
-| Terminal | **xterm.js** + **node-pty** | Terminal real (PowerShell, cmd, WSL, bash) |
-| Persistência | **SQLite** (better-sqlite3) + FTS5 | Local, rápido, sem servidor |
-| Vetores | **sqlite-vec** | Busca semântica local |
-| Modelos locais | **Ollama**, **llama.cpp server**, **LM Studio** | Cobre os três caminhos mais usados |
-| Modelos de nuvem | Anthropic, OpenAI, OpenRouter e compatíveis | Mesma interface de provedor |
-| Voz | **whisper.cpp** (transcrição local) e síntese local ou do provedor | Ditado e conversa sem enviar áudio a terceiros |
-| Automação de tela | Captura e entrada por API nativa do sistema | Controle de computador com aprovação |
-| Contratos | **Zod** | Validação de IPC, configuração e manifestos |
-| Testes | **Vitest**, **Playwright** (E2E), testes de avaliação de modelos | Unidade, interface e qualidade do agente |
-| Empacotamento | **electron-builder** (NSIS, MSIX, DMG, AppImage) | Instaladores por sistema |
+O plano original previa Ollama, monorepo pnpm, Tailwind e Radix, node-pty, sqlite-vec, Vitest e Playwright. A implementação tomou outro caminho em vários pontos; esta tabela é o que **existe**, e a coluna "Plano original" é o que mudou.
 
-Estrutura de pastas (pnpm workspaces):
+| Área | Escolha real | Plano original | Motivo da mudança |
+|---|---|---|---|
+| Shell desktop | **Electron 45** (Node 24 embutido), servidor em `utilityProcess`, porta aleatória e senha por sessão | Electron + Vite | Igual; a 1.0.0 usava um lançador que abria o navegador e foi descartada |
+| Linguagem | **TypeScript** em todo o projeto | igual | — |
+| UI | **React 18 + Vite 5**, CSS próprio | React + Tailwind + Radix | Menos dependências; temas e tokens em um só `styles.css` |
+| Editor | **Monaco 0.58** com workers locais | igual | — |
+| Terminal | Processo de shell por sessão com polling de 400 ms, **sem PTY** | xterm.js + node-pty | node-pty exige compilação nativa no instalador; fica como pendência |
+| Persistência | **`node:sqlite`** (embutido no Node 24) | better-sqlite3 + FTS5 | Zero dependência nativa |
+| Busca no projeto | **BM25** local sobre trechos de arquivos | sqlite-vec (embeddings) | Funciona sem modelo; embeddings continuam pendentes |
+| Modelos locais | **node-llama-cpp 3.8** (GGUF direto, dentro do app) | Ollama, llama.cpp server, LM Studio | O usuário não precisa instalar nada além do `.gguf` |
+| Modelos de nuvem | OpenRouter, OpenAI, Anthropic e compatíveis | igual | — |
+| Documentos | **PDF** (unpdf/pdf.js), **DOCX** e **XLSX** (leitor de ZIP próprio) | OCR e extração ampla | Sem OCR: PDF escaneado é recusado com mensagem clara |
+| Voz | **não implementada** | whisper.cpp | Pendente |
+| Contratos | Validação manual nos limites HTTP | Zod | Pendente |
+| Testes | **`node:test`** via tsx (**31 testes**) | Vitest + Playwright | Sem E2E automatizado; interface verificada à mão no navegador do app |
+| Qualidade | **ESLint 9** (typescript-eslint, react-hooks) e Prettier configurados; `npm run check` | ESLint + Prettier | Prettier ainda não foi aplicado em todo o código (`format:check` falharia) |
+| CI | **GitHub Actions** (`.github/workflows/ci.yml`: tsc, ESLint, testes, builds) em Windows | CI multiplataforma | Ainda não rodou no GitHub; só Windows |
+| Empacotamento | **Instalador próprio** em C# (ZIP anexado ao `.exe`, por usuário, com desinstalador) | electron-builder (NSIS, MSIX, DMG, AppImage) | Só Windows |
+| Repositório | Pasta única (sem workspaces) | pnpm workspaces com `apps/` e `packages/` | O núcleo é `server/`, a interface é `src/` |
+
+Estrutura real:
 
 ```
-zenith/
-  apps/desktop/        Electron: main, preload, renderer (React)
-  apps/web/            build web do mesmo renderer (modo servidor)
-  apps/mobile/         PWA do renderer com ajustes de toque
-  packages/core/       agente, conversas, permissões, eventos, memória
-  packages/providers/  Ollama, OpenAI-compatível, Anthropic, OpenAI, OpenRouter
-  packages/tools/      arquivos, shell, web, git, LSP, automação de tela
-  packages/skills/     carregador de SKILL.md e comandos
-  packages/plugins/    SDK, manifesto, marketplace, verificação estática
-  packages/hooks/      eventos e execução de hooks
-  packages/mcp/        cliente MCP (stdio, HTTP, SSE)
-  packages/voice/      ditado, conversa falada, transcrição de reuniões
-  packages/schedule/   agendamento de tarefas
-  packages/cli/        zenith (interativo) e zenith -p (headless)
-  packages/sdk/        biblioteca pública do núcleo
-  extensions/vscode/   extensão do VS Code
-  extensions/jetbrains/ plugin do JetBrains
-  extensions/browser/  extensão de navegador (Chromium)
-  extensions/office/   complemento para Office
+zenith code/
+  electron/      janela, bandeja, atalho global, preload
+  server/        núcleo: agente, provedores, ferramentas, permissões, MCP, hooks,
+                 skills, subagentes, plugins, documentos, menções, Git, pesquisa
+  src/           interface React (chat, editor, terminal, painéis, configurações)
+  skills/        skills que vêm com o app
+  prompts/       prompt "jailbreak" (opcional, ligado nas configurações)
+  installer/     instalador e desinstalador em C#
+  scripts/       build do servidor
+  docs/          estes documentos
 ```
+
+## Estado atual por passo
+
+Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não iniciado**. Levantado na 1.0.4 em desenvolvimento; os itens "feito" têm teste automatizado ou foram vistos funcionando no app, e os que dependem do Windows (bandeja, atalho global) só foram conferidos pelo log.
+
+| Passo | Situação | O que existe | O que falta |
+|---|---|---|---|
+| 1 Escopo e matriz | não iniciado | Documentos 01 a 08 | Matriz formal das 126 funções com critério de aceite |
+| 2 Qualidade e CI | parcial | `npm run check` (tsc + ESLint + testes), workflow do GitHub Actions | Testes E2E, Prettier aplicado, CI multiplataforma, monorepo |
+| 3 Shell e sistema | parcial | Janela, bandeja, atalho global com alternativas, temas, paleta de comandos | Inglês, notificações, barra de status, acessibilidade testada |
+| 4 Armazenamento | parcial | SQLite local, chaves protegidas (DPAPI), exportar tudo | Configuração em 3 camadas, modo seguro, apagar tudo |
+| 5 Provedores | feito | Nativo, OpenAI-compatível, Anthropic, tentativas em 429/502/503 | — |
+| 6 Capacidades | parcial | Raciocínio ligado/desligado, contexto detalhado, compactação automática | Orçamento de raciocínio, esforço, edição de contexto |
+| 7 Modelos | feito | Lista por categoria de preço (OpenRouter), pasta de modelos | Download de modelos com progresso |
+| 8 Parâmetros | parcial | Contagem exata (modelo local), **estilo por conversa**, janela de contexto configurável | Presets |
+| 9 Chat e entrada | parcial | Markdown, anexos (texto, **PDF, DOCX, XLSX**), `/` comandos, **menções `@arquivo`** | Colar imagens, ditado, conversa falada, modo Vim |
+| 10 Conversas | feito | Busca, fixar, renomear, ramificar | Destaque na busca, arquivar |
+| 11 Ramificação e exportação | parcial | Ramificar a partir de uma resposta, exportar tudo | Navegar entre versões, PDF, compartilhar HTML |
+| 12 Projetos | feito | Pasta, instruções, arquivos de referência | — |
+| 13 Conhecimento | parcial | BM25, leitura de PDF/DOCX/XLSX com marcação de página | Embeddings, OCR, citações clicáveis por página, reuniões |
+| 14 Artefatos | parcial | HTML e SVG, edição ao vivo, versões | React, Mermaid, ponte para o modelo, publicar |
+| 15 Agente | feito | Loop de 15 passos, ferramentas, subagente | Suíte de avaliação, SDK público |
+| 16 Permissões | parcial | Quatro modos, "sempre permitir", hooks | Auditoria exportável, regras por projeto |
+| 17 Arquivos e checkpoints | parcial | Diff por trecho, aceitar/reverter, desfazer | Rewind de conversa, diretórios adicionais |
+| 18 Terminal | parcial | Terminal com sessão persistente, tarefas em segundo plano | PTY real, abas, sandbox, `/doctor` |
+| 19 Editor e IDE | parcial | Monaco, abas, salvar, ir para a definição por padrões de texto | LSP real, extensões VS Code e JetBrains |
+| 20 Git | parcial | Ramos, commit com mensagem sugerida, push, PR (`gh`) | Worktrees, PR por menção em CI |
+| 21 Subagentes | parcial | **Subagentes em Markdown** (`.zenith/agents`), tela Subagentes, `/agents`, execução em paralelo, **lista de tarefas** (`update_tasks`) | Equipes com mensagens entre agentes, `/agents` interativo |
+| 22 Skills | feito | `SKILL.md`, editor, ligar/desligar | — |
+| 23 Plugins | parcial | **Plugins** (skills, subagentes, MCP) instalados de pasta ou Git, com relatório de verificação, ligar/desligar/remover | Marketplace, assinatura, extensões de desktop, complemento do Office |
+| 24 Hooks | parcial | PreToolUse, PostToolUse, SessionStart, Stop | Mais eventos, log de execução |
+| 25 MCP | parcial | Cliente stdio, instruções do servidor no contexto | HTTP/SSE, conectores, tela de servidores |
+| 26 Pesquisa | parcial | `/pesquisa` com relatório e fontes, 3 buscadores | Sessão proativa |
+| 27 Preview e dados | parcial | `analyze_csv`, gráficos em texto | Preview de app rodando, Python em sandbox, gráficos reais |
+| 28 Memória | parcial | `remember`, arquivo de memória, resumo da conversa | Usar conversas antigas, pausar memória, importar |
+| 29 Automação | não iniciado | Agendamento (só com o app aberto) | Cowork, controle de tela, extensão de navegador |
+| 30 Release | parcial | Instalador Windows, atualização manual | Modo web e PWA, atualização automática, onboarding, macOS e Linux |
+
+### Mudanças da 1.0.4 (em desenvolvimento, sem release)
+
+- **Estilo de resposta por conversa** (menu de ferramentas) e **menções `@arquivo`** com busca no campo de texto.
+- **Leitura de PDF, DOCX e XLSX** como anexo, em `@menção` e na ferramenta `read_file`.
+- **Subagentes em Markdown**, tela Subagentes, comando `/agents`, vários subagentes ao mesmo tempo, ferramenta `update_tasks` com lista visível no painel Tarefas.
+- **Plugins instaláveis** com verificação estática antes da instalação.
+- **Barra de contexto detalhada** (mensagens, resultados de ferramentas, resumo, ferramentas do sistema, ferramentas MCP, instruções do sistema, skills, instruções dos servidores MCP, memória e projeto, reserva de compactação e espaço livre), para o modelo local e para a nuvem, e **compactação automática** ao entrar na reserva (12% do fim da janela).
+- Editor Monaco, busca por relevância no projeto, terminal com sessão persistente, bandeja e atalho global (da rodada anterior, também sem release).
+- ESLint, Prettier e CI no GitHub.
+
+### Limites conhecidos (declarados, não escondidos)
+
+- Contagem de tokens **exata só no modelo local carregado**; na nuvem é estimativa por caracteres ÷ 4.
+- Ferramentas MCP só entram na barra de contexto depois do primeiro turno da conversa (a consulta não inicia servidores).
+- A verificação de plugins é por padrões de texto: avisa, mas não prova segurança. Servidores MCP de plugins rodam programas no computador.
+- PDF escaneado não é lido (sem OCR). Fórmulas do XLSX mostram o valor guardado.
+- "Ir para a definição" usa padrões de texto, não um servidor de linguagem.
 
 ---
-
 ## Fase 0 — Fundação (passos 1–4)
 
 ### Passo 1 — Escopo, matriz de paridade e critérios

@@ -15,25 +15,37 @@
     "start": "tsx server/index.ts",
     "cli": "tsx server/cli.ts",
     "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write \"{server,src,electron,scripts}/**/*.{ts,tsx,mjs,cjs,css}\"",
+    "format:check": "prettier --check \"{server,src,electron,scripts}/**/*.{ts,tsx,mjs,cjs,css}\"",
+    "check": "npm run typecheck && npm run lint && npm test",
     "test": "tsx --test server/tests/core.test.ts"
   },
   "dependencies": {
     "dompurify": "^3.1.6",
     "katex": "0.16.11",
     "marked": "^14.1.2",
+    "monaco-editor": "^0.58.0",
     "node-llama-cpp": "3.8.1",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "unpdf": "^2.2.3"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@types/node": "^22.7.5",
     "@types/react": "^18.3.5",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^4.3.2",
     "concurrently": "^9.0.1",
     "electron": "^45.4.1",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.2",
     "tsx": "^4.19.1",
     "typescript": "^5.6.2",
+    "typescript-eslint": "^8.74.0",
     "vite": "^5.4.8"
   }
 }

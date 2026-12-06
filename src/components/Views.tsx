@@ -36,7 +36,7 @@ export function ViewRouter(p: Props) {
         {p.view === "projects" && <ProjectsView {...p} />}
         {p.view === "automations" && <AutomationsView {...p} />}
         {p.view === "artifacts" && <ArtifactsView {...p} />}
-        {p.view === "agents" && <AgentsView />}
+        {p.view === "agents" && <AgentsView onToast={p.onToast} />}
       </div>
     </div>
   );
@@ -210,11 +210,80 @@ function AutomationsView(p: Props) {
   );
 }
 
-function AgentsView() {
+const AGENT_TEMPLATE = (name: string) => `---
+name: ${name}
+description: Diga em uma frase quando usar este subagente
+# tools: read_file, search_project   (omitido = só lê; write_file, edit_file e run_command pedem aprovação)
+---
+Escreva aqui as instruções do subagente: o que ele faz, como investiga e como deve responder.
+`;
+
+function AgentsView({ onToast }: { onToast: (m: string) => void }) {
+  const [agents, setAgents] = useState<{ name: string; description: string; tools: string[]; canWrite: boolean; origin: "projeto" | "app" }[]>([]);
+  const [editing, setEditing] = useState<{ name: string; content: string; isNew: boolean; origin: "projeto" | "app" } | null>(null);
+  const [err, setErr] = useState("");
+  const load = () => api.agents().then(setAgents).catch((e) => setErr((e as Error).message));
+  useEffect(() => { void load(); }, []);
+
+  async function open(name: string) {
+    try {
+      const f = await api.agentFile(name);
+      setEditing({ name, content: f.content, isNew: false, origin: f.origin });
+      setErr("");
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  }
+  async function save() {
+    if (!editing) return;
+    try {
+      await api.saveAgent(editing.name, editing.content);
+      onToast(`Subagente ${editing.name} salvo em .zenith/agents.`);
+      setEditing(null);
+      setErr("");
+      void load();
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  }
+  async function remove() {
+    if (!editing || !(await askConfirm({ title: "Apagar subagente", message: `Apagar o subagente "${editing.name}" do projeto?`, confirm: "Apagar", danger: true }))) return;
+    await api.deleteAgent(editing.name).catch(() => undefined);
+    setEditing(null);
+    void load();
+  }
+
   return (
     <>
-      <Header title="Equipe de agentes" sub="Várias sessões de agente trabalhando em paralelo, com tarefas e mensagens compartilhadas." />
-      <div className="empty-state">Em breve (passo 21 do plano). Por enquanto, use subagentes pelo chat com a skill subagent-driven-development.</div>
+      <Header title="Subagentes" sub="Ajudantes com contexto próprio, definidos em Markdown. O agente principal chama vários ao mesmo tempo quando a tarefa se divide." action={<button className="btn primary" onClick={() => setEditing({ name: "meu-agente", content: AGENT_TEMPLATE("meu-agente"), isNew: true, origin: "projeto" })}><Icon name="plus" size={16} /> Novo subagente</button>} />
+      {err && <div className="banner danger" role="alert">{err}</div>}
+      {editing ? (
+        <div className="agent-editor">
+          <label className="field">
+            <span>Nome (letras minúsculas, números e hífens)</span>
+            <input value={editing.name} disabled={!editing.isNew} onChange={(e) => setEditing({ ...editing, name: e.target.value, content: editing.content.replace(/^name:.*$/m, `name: ${e.target.value}`) })} aria-label="Nome do subagente" />
+          </label>
+          <textarea className="skill-text" value={editing.content} onChange={(e) => setEditing({ ...editing, content: e.target.value })} spellCheck={false} aria-label="Definição do subagente" rows={14} />
+          {editing.origin === "app" && !editing.isNew && <p className="hint">Este vem com o Zenith. Salvar cria uma cópia no projeto que passa a valer no lugar dele.</p>}
+          <div className="rrow">
+            <button className="btn primary" onClick={() => void save()}>Salvar</button>
+            <button className="btn" onClick={() => setEditing(null)}>Cancelar</button>
+            <span className="grow" />
+            {!editing.isNew && editing.origin === "projeto" && <button className="btn danger" onClick={() => void remove()}>Apagar</button>}
+          </div>
+        </div>
+      ) : (
+        <div className="grid">
+          {agents.map((a) => (
+            <button key={a.name} className="card clickable agent-card" onClick={() => void open(a.name)}>
+              <strong>{a.name}</strong>
+              <span className="muted small">{a.origin === "app" ? "vem com o app" : "do projeto"} · {a.canWrite ? "pode editar e rodar comandos (com aprovação)" : "só lê"}</span>
+              <span>{a.description}</span>
+              <span className="muted small">Ferramentas: {a.tools.join(", ")}</span>
+            </button>
+          ))}
+        </div>
+      )}
     </>
   );
 }

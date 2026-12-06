@@ -1,7 +1,7 @@
 // Zenith Code — app de desktop (Electron).
 // A janela é nativa e o servidor roda num processo filho gerenciado pelo próprio app (utilityProcess):
 // nasce e morre com o programa, usa uma porta livre escolhida na hora e só aceita pedidos com a senha da sessão.
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, shell, utilityProcess } from "electron";
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, session, shell, Tray, utilityProcess } from "electron";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -25,6 +25,13 @@ let server = null;
 let serverPort = 0;
 let win = null;
 let quitting = false;
+let tray = null;
+let trayMenu = () => Menu.buildFromTemplate([]);
+
+// Preferências do app de desktop (arquivo simples nos dados do usuário).
+const PREFS = path.join(HOME, "desktop.json");
+const prefs = { trayOnClose: false, shortcut: "Control+Alt+Space", ...(() => { try { return JSON.parse(fs.readFileSync(PREFS, "utf8")); } catch { return {}; } })() };
+const savePrefs = () => fs.writeFileSync(PREFS, JSON.stringify(prefs, null, 2));
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -98,6 +105,48 @@ const LOADING = `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype ht
 <div style="text-align:center"><svg width="44" height="44" viewBox="0 0 32 32"><path d="M16 2c1 7 3.5 11 14 14-10.5 3-13 7-14 14-1-7-3.5-11-14-14C12.5 13 15 9 16 2z" fill="#d97757"/><circle cx="16" cy="16" r="2.4" fill="#262624"/></svg>
 <div style="margin-top:14px;color:#f2f0e9;font-size:18px">Zenith Code</div><div style="margin-top:6px">Iniciando…</div></div></body></html>`)}`;
 
+/** Mostra a janela (ou a cria de volta) e põe o cursor na caixa de mensagem: a "janela rápida". */
+function showQuick() {
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+  win.webContents.executeJavaScript("document.querySelector('textarea[aria-label=\"Mensagem\"]')?.focus()").catch(() => undefined);
+}
+
+function setupTray() {
+  const img = fs.existsSync(ICON) ? nativeImage.createFromPath(ICON).resize({ width: 16, height: 16 }) : nativeImage.createEmpty();
+  tray = new Tray(img);
+  tray.setToolTip("Zenith Code");
+  trayMenu = () => Menu.buildFromTemplate([
+    { label: "Abrir o Zenith Code", click: showQuick },
+    { type: "separator" },
+    { label: "Continuar em segundo plano ao fechar a janela", type: "checkbox", checked: prefs.trayOnClose, click: (i) => { prefs.trayOnClose = i.checked; savePrefs(); } },
+    { label: activeShortcut ? `Atalho para abrir: ${activeShortcut.replace("Control", "Ctrl")}` : "Atalho global indisponível (em uso por outro programa)", enabled: false },
+    { type: "separator" },
+    { label: "Sair", click: () => app.quit() },
+  ]);
+  tray.setContextMenu(trayMenu());
+  tray.on("click", showQuick);
+}
+
+let activeShortcut = "";
+/** Tenta o atalho preferido e, se outro programa já o usa (como o Claude), cai para as alternativas. */
+function registerShortcut() {
+  for (const combo of [...new Set([prefs.shortcut, "Control+Alt+Space", "Control+Shift+Space", "Control+Alt+Z", "Control+Alt+J"])]) {
+    try {
+      if (globalShortcut.register(combo, () => (win && win.isVisible() && win.isFocused() ? win.hide() : showQuick()))) {
+        activeShortcut = combo;
+        log(`Atalho global: ${combo}`);
+        break;
+      }
+      log(`Atalho global ${combo} já está em uso por outro programa; tentando outro.`);
+    } catch (e) {
+      log(`Atalho global inválido (${combo}): ${e.message}`);
+    }
+  }
+  tray?.setContextMenu(trayMenu());
+}
 async function start() {
   nativeTheme.themeSource = "dark";
 
@@ -134,6 +183,13 @@ async function start() {
     },
   });
   win.removeMenu();
+  // Com "continuar em segundo plano", fechar a janela só a esconde; o servidor segue ativo na bandeja.
+  win.on("close", (e) => {
+    if (prefs.trayOnClose && !quitting) {
+      e.preventDefault();
+      win.hide();
+    }
+  });
   win.once("ready-to-show", () => win.show());
   win.on("closed", () => (win = null));
 
@@ -150,6 +206,8 @@ async function start() {
     }
   });
 
+  setupTray();
+  registerShortcut();
   await win.loadURL(LOADING);
   try {
     const port = await startServer();
@@ -162,6 +220,8 @@ async function start() {
 
 app.on("before-quit", () => {
   quitting = true;
-  server?.kill();
+  try { server?.postMessage({ type: "shutdown" }); } catch { /* já encerrado */ }
+  setTimeout(() => server?.kill(), 1500);
 });
-app.on("window-all-closed", () => app.quit());
+app.on("will-quit", () => globalShortcut.unregisterAll());
+app.on("window-all-closed", () => { if (!prefs.trayOnClose) app.quit(); });

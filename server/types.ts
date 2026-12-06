@@ -36,6 +36,10 @@ export interface ProviderConfig {
 
 export type Mode = "ask" | "accept_edits" | "plan" | "bypass";
 
+export const RESPONSE_STYLES = ["normal", "conciso", "detalhado", "didatico"] as const;
+export type ResponseStyle = (typeof RESPONSE_STYLES)[number];
+export const isStyle = (v: unknown): v is ResponseStyle => typeof v === "string" && (RESPONSE_STYLES as readonly string[]).includes(v);
+
 export interface Settings {
   providers: ProviderConfig[];
   defaultProvider: string;
@@ -46,13 +50,17 @@ export interface Settings {
   alwaysAllow: string[];
   temperature: number;
   topP: number;
-  responseStyle: "normal" | "conciso" | "detalhado" | "didatico";
+  responseStyle: ResponseStyle;
   maxTokens: number;
   customPrompt: string;
   /** Liga o prompt "jailbreak" (prompts/jailbreak.md), lido pelo modelo no prompt de sistema. */
   jailbreak: boolean;
   /** Deixa o modelo local (Qwen3) pensar antes de responder; o raciocínio aparece recolhido. */
   reasoning: boolean;
+  /** Janela de contexto dos modelos de nuvem, em tokens (o modelo local usa a do próprio servidor). */
+  contextWindow: number;
+  /** Resume a conversa sozinho quando o contexto entra na reserva de compactação. */
+  autoCompact: boolean;
 }
 
 export interface Conversation {
@@ -62,6 +70,8 @@ export interface Conversation {
   projectId?: string | null;
   kind?: "chat" | "cowork" | "code";
   folder?: string | null;
+  /** Estilo de resposta desta conversa (sobrepõe o das Configurações); nulo = usar o global. */
+  style?: ResponseStyle | null;
   messageCount?: number;
   createdAt: number;
   updatedAt: number;

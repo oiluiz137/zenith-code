@@ -37,6 +37,7 @@ export const dataDir = DATA_DIR;
 for (const sql of [
   "ALTER TABLE conversations ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'",
   "ALTER TABLE conversations ADD COLUMN folder TEXT",
+  "ALTER TABLE conversations ADD COLUMN style TEXT",
 ]) {
   try {
     db.exec(sql);
@@ -67,7 +68,8 @@ export function createConversation(title = "Nova conversa", kind: SessionKind = 
   return { id, title, pinned: false, kind, folder, createdAt: now, updatedAt: now };
 }
 
-export function updateConversation(id: string, patch: { title?: string; pinned?: boolean; folder?: string | null }): void {
+export function updateConversation(id: string, patch: { title?: string; pinned?: boolean; folder?: string | null; style?: string | null }): void {
+  if (patch.style !== undefined) db.prepare("UPDATE conversations SET style = ? WHERE id = ?").run(patch.style, id);
   if (patch.title !== undefined) db.prepare("UPDATE conversations SET title = ? WHERE id = ?").run(patch.title, id);
   if (patch.pinned !== undefined) db.prepare("UPDATE conversations SET pinned = ? WHERE id = ?").run(patch.pinned ? 1 : 0, id);
   if (patch.folder !== undefined) db.prepare("UPDATE conversations SET folder = ? WHERE id = ?").run(patch.folder, id);
@@ -134,7 +136,7 @@ export function listArtifactMessages(): { conversationId: string; title: string;
   const rows = db.prepare(`
     SELECT c.id AS conversationId, c.title AS title, m.id AS messageId, m.content AS content, m.created_at AS createdAt
     FROM messages m JOIN conversations c ON c.id = m.conversation_id
-    WHERE m.role = 'assistant' AND m.content LIKE '%\`\`\`html%'
+    WHERE m.role = 'assistant' AND (m.content LIKE '%\`\`\`html%' OR m.content LIKE '%\`\`\`svg%')
     ORDER BY m.created_at DESC LIMIT 200
   `).all() as any[];
   return rows.map((r) => ({ conversationId: r.conversationId, title: r.title, messageId: r.messageId, content: String(r.content), createdAt: Number(r.createdAt) }));
@@ -384,6 +386,8 @@ export function getSettings(): Settings {
     customPrompt: "",
     jailbreak: false,
     reasoning: false,
+    contextWindow: 128000,
+    autoCompact: true,
   };
   const saved = getKv<Partial<Settings>>("settings", {});
   const merged = { ...defaults, ...saved };
@@ -408,6 +412,7 @@ function toConversation(r: any): Conversation {
     projectId: r.project_id ?? null,
     kind: (r.kind ?? "chat") as SessionKind,
     folder: r.folder ?? null,
+    style: r.style ?? null,
     messageCount: r.message_count ?? 0,
     createdAt: r.created_at,
     updatedAt: r.updated_at,

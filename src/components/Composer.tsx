@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { Mode, ProviderConfig } from "../../server/types";
 import { Icon } from "./Icons";
+import { api } from "../api";
 
 export const MODE_LABELS: Record<Mode, string> = {
   ask: "Perguntar",
@@ -54,7 +55,20 @@ interface Props {
   /** Porcentagem do contexto usada nesta conversa (círculo ao lado do modo). */
   contextPct?: number | null;
   onContext?: () => void;
+  /** Conversa atual (para achar arquivos nas menções @). */
+  conversationId?: string | null;
+  /** Estilo de resposta da conversa; "" = usar o das Configurações. */
+  style?: string;
+  onStyle?: (s: string) => void;
 }
+
+const STYLE_LABELS: [string, string][] = [
+  ["", "Padrão das Configurações"],
+  ["normal", "Equilibrado"],
+  ["conciso", "Conciso"],
+  ["detalhado", "Detalhado"],
+  ["didatico", "Didático"],
+];
 
 type Pop = "attach" | "tools" | "model" | "mode" | null;
 
@@ -77,8 +91,13 @@ export function Composer(p: Props) {
     const close = (e: MouseEvent) => {
       if (boxRef.current && !boxRef.current.contains(e.target as Node)) setPop(null);
     };
+    const esc = (e: globalThis.KeyboardEvent) => e.key === "Escape" && setPop(null);
     document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", esc);
+    };
   }, [pop]);
 
   // A caixa cresce com o texto até um limite.
@@ -101,11 +120,47 @@ export function Composer(p: Props) {
     { name: "init", description: "Cria um ZENITH.md com o contexto do projeto" },
     { name: "memory", description: "Mostra a memória persistente" },
     { name: "skills", description: "Lista as skills disponíveis" },
+    { name: "agents", description: "Lista os subagentes disponíveis" },
     { name: "permissions", description: "Mostra as regras de permissão" },
   ];
   const suggestions = slash === null ? [] : [...builtins, ...(p.skills ?? [])].filter((s) => s.name.toLowerCase().includes(slash)).slice(0, 7);
 
+  // Menções: "@parte-do-nome" no fim do texto sugere arquivos e pastas da pasta de trabalho.
+  const mentionQuery = /(?:^|\s)@([^\s@]*)$/.exec(p.value)?.[1] ?? null;
+  const [files, setFiles] = useState<string[]>([]);
+  const [fileIdx, setFileIdx] = useState(0);
+  useEffect(() => {
+    if (mentionQuery === null) {
+      setFiles([]);
+      return;
+    }
+    let live = true;
+    const t = setTimeout(() => {
+      api.mentionSearch(mentionQuery, p.conversationId ?? undefined).then((r) => live && (setFiles(r), setFileIdx(0))).catch(() => live && setFiles([]));
+    }, 120);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [mentionQuery, p.conversationId]);
+  const pickFile = (f: string) => {
+    p.onChange(p.value.replace(/@[^\s@]*$/, `@${f}${f.endsWith("/") ? "" : " "}`));
+    taRef.current?.focus();
+  };
+
   function onKey(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (files.length > 0 && mentionQuery !== null) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        setFileIdx((i) => (i + (e.key === "ArrowDown" ? 1 : files.length - 1)) % files.length);
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        pickFile(files[fileIdx] ?? files[0]);
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       if (suggestions.length > 0 && slash !== null && !suggestions.some((s) => s.name === slash)) {
@@ -140,6 +195,16 @@ export function Composer(p: Props) {
           ))}
         </div>
       )}
+      {files.length > 0 && mentionQuery !== null && (
+        <div className="slash-menu files" role="listbox" aria-label="Arquivos para mencionar">
+          {files.map((f, i) => (
+            <button key={f} className={i === fileIdx ? "on" : ""} onMouseDown={(e) => e.preventDefault()} onClick={() => pickFile(f)}>
+              <span className="slash-name">@{f.split("/").filter(Boolean).pop()}{f.endsWith("/") ? "/" : ""}</span>
+              <span className="slash-desc">{f}</span>
+            </button>
+          ))}
+        </div>
+      )}
       <div className="composer">
         {p.attachments.length > 0 && (
           <div className="file-chips">
@@ -168,7 +233,7 @@ export function Composer(p: Props) {
             </button>
             {pop === "attach" && (
               <div className="popover up">
-                <button onClick={() => { setPop(null); fileRef.current?.click(); }}><Icon name="clip" size={15} /> Anexar arquivo de texto</button>
+                <button onClick={() => { setPop(null); fileRef.current?.click(); }}><Icon name="clip" size={15} /> Anexar arquivo (texto, PDF, DOCX, XLSX)</button>
                 {p.onPickFolder && <button onClick={() => { setPop(null); p.onPickFolder?.(); }}><Icon name="folder" size={15} /> Escolher pasta de trabalho</button>}
                 <button onClick={() => { setPop(null); p.onOpenView("projects"); }}><Icon name="layers" size={15} /> Usar um projeto</button>
                 <button onClick={() => { setPop(null); p.onChange("/"); taRef.current?.focus(); }}><Icon name="spark" size={15} /> Usar uma skill</button>
@@ -190,6 +255,17 @@ export function Composer(p: Props) {
                     <span className={`switch sm ${tools[k] ? "on" : ""}`} />
                   </button>
                 ))}
+                {p.onStyle && (
+                  <>
+                    <div className="menu-label">Estilo de resposta desta conversa</div>
+                    {STYLE_LABELS.map(([k, label]) => (
+                      <button key={k} onClick={() => { p.onStyle?.(k); setPop(null); }}>
+                        <span className="grow">{label}</span>
+                        {(p.style ?? "") === k ? <span className="check"><Icon name="check" size={14} /></span> : null}
+                      </button>
+                    ))}
+                  </>
+                )}
               </div>
             )}
           </div>

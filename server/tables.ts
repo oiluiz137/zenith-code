@@ -1,7 +1,7 @@
 // Análise de tabelas CSV/TSV para o agente: perfil das colunas e agrupamentos, com gráfico de barras em texto.
 
 export function parseCsv(text: string): string[][] {
-  const clean = text.replace(/^﻿/, "");
+  const clean = text.replace(/^\uFEFF/, "");
   const first = clean.split(/\r?\n/, 1)[0] ?? "";
   const delim = [",", ";", "\t", "|"].map((d) => ({ d, n: first.split(d).length })).sort((a, b) => b.n - a.n)[0].d;
   const rows: string[][] = [];

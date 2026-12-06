@@ -3,16 +3,20 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ChatMessage, Mode, ProviderConfig, Settings, StreamEvent, ToolSpec } from "./types.ts";
-import { addCheckpoint, appendMessage, conversationFolder, conversationProjectId, getKv, getProject, getSettings, listMessages, listProjectFiles, saveSettings, setKv } from "./store.ts";
+import { expandMentions } from "./mentions.ts";
+import { loadAgents, agentTools, agentCanWrite, type AgentDef } from "./subagents.ts";
+import { addCheckpoint, appendMessage, conversationFolder, getConversation, conversationProjectId, getKv, getProject, getSettings, listMessages, listProjectFiles, saveSettings, setKv } from "./store.ts";
 import { streamChat } from "./providers.ts";
 import { APP_ROOT } from "./paths.ts";
 import { deepResearch, sourcesMarkdown } from "./research.ts";
-import { stripThinking } from "./native.ts";
+
 import { TOOLS, executeTool, describeAction, permissionKey, resolveInside, type Risk } from "./tools.ts";
 import { requestPermission, type Decision } from "./permissions.ts";
 import { loadSkills, skillsIndex, type Skill } from "./skills.ts";
 import { runHooks } from "./hooks.ts";
-import { callMcpTool, ensureServers, mcpTools } from "./mcp.ts";
+import { callMcpTool, ensureServers, mcpTools, mcpInstructions } from "./mcp.ts";
+import { contextBreakdown, type ContextParts, type ContextBreakdown } from "./workspace.ts";
+import { CONTEXT_SIZE, countTokens, stripThinking } from "./native.ts";
 import { revealSecret } from "./secrets.ts";
 
 const MAX_STEPS = 15;
@@ -24,10 +28,34 @@ const LOAD_SKILL_TOOL: ToolSpec = {
   parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
 };
 
-const DELEGATE_TOOL: ToolSpec = {
-  name: "delegate_task",
-  description: "Delegate a read-only investigation to a subagent with its own fresh context (it can list/read files, search text and use the web, but cannot change anything). Use it to explore large parts of a project without filling your own context. Returns the subagent's summary.",
-  parameters: { type: "object", properties: { task: { type: "string", description: "Complete, self-contained instructions for the subagent." } }, required: ["task"] },
+function delegateTool(agents: AgentDef[]): ToolSpec {
+  return {
+    name: "delegate_task",
+    description: `Delegate a task to a subagent with its own fresh context. By default it is read-only (list/read files, search, web). Use it to explore large parts of a project without filling your own context. Call it several times in the same turn to run subagents in parallel. Returns the subagent's summary. Available agents: ${agents.map((a) => `${a.name} (${a.description})`).join("; ") || "none"}.`,
+    parameters: {
+      type: "object",
+      properties: {
+        task: { type: "string", description: "Complete, self-contained instructions for the subagent." },
+        agent: { type: "string", description: "Optional name of a defined agent; omit for the generic read-only subagent." },
+      },
+      required: ["task"],
+    },
+  };
+}
+
+const TASKS_TOOL: ToolSpec = {
+  name: "update_tasks",
+  description: "Keep a visible task list for the user on multi-step work. Send the WHOLE list each time (it replaces the previous one). Keep one item in_progress at a time; mark items completed as you finish them.",
+  parameters: {
+    type: "object",
+    properties: {
+      tasks: {
+        type: "array",
+        items: { type: "object", properties: { content: { type: "string" }, status: { type: "string", enum: ["pending", "in_progress", "completed"] } }, required: ["content", "status"] },
+      },
+    },
+    required: ["tasks"],
+  },
 };
 
 const REMEMBER_TOOL: ToolSpec = {
@@ -36,8 +64,6 @@ const REMEMBER_TOOL: ToolSpec = {
   parameters: { type: "object", properties: { fact: { type: "string", description: "One short sentence." } }, required: ["fact"] },
 };
 
-/** Ferramentas que o subagente pode usar: só leitura e web. */
-const SUBAGENT_TOOLS = new Set(["list_dir", "read_file", "search_text", "analyze_csv", "web_search", "web_fetch"]);
 const SUBAGENT_STEPS = 8;
 
 export interface ToolFlags {
@@ -58,7 +84,7 @@ export interface TurnParams {
   signal: AbortSignal;
   emit: (event: StreamEvent) => void;
   /** Preenchido durante o turno: roda um subagente de leitura e devolve o resumo. */
-  delegate?: (task: string) => Promise<string>;
+  delegate?: (task: string, agent?: string) => Promise<string>;
 }
 
 const ALL_FLAGS: ToolFlags = { web: true, mcp: true, skills: true, exec: true };
@@ -70,6 +96,58 @@ function flagFor(name: string): keyof ToolFlags | null {
   if (name.startsWith("mcp__")) return "mcp";
   if (name === "load_skill") return "skills";
   return null;
+}
+
+/** Ferramentas que o modelo recebe: internas e MCP, já filtradas pelos interruptores da conversa. */
+export function availableTools(flags: ToolFlags, agents: AgentDef[]): { builtin: ToolSpec[]; mcp: ToolSpec[] } {
+  const on = (t: ToolSpec) => {
+    const f = flagFor(t.name);
+    return !f || flags[f];
+  };
+  return {
+    builtin: [...TOOLS.map(({ risk: _r, ...spec }) => spec), LOAD_SKILL_TOOL, delegateTool(agents), TASKS_TOOL, REMEMBER_TOOL].filter(on),
+    mcp: mcpTools().filter(on),
+  };
+}
+
+/** Janela de contexto do provedor: a do servidor local, ou a configurada para a nuvem. */
+export const contextLimitFor = (settings: Settings, provider?: ProviderConfig) => (provider?.kind === "native" ? CONTEXT_SIZE : Math.max(4096, settings.contextWindow || 128000));
+
+/** Tudo o que ocupa a janela de contexto desta conversa, separado por categoria (mesma montagem do turno). */
+export async function contextParts(conversationId: string, settings: Settings, mode: Mode, skills: Skill[], flags: ToolFlags, agents: AgentDef[], query: string): Promise<ContextParts> {
+  const sys = systemParts(settings, mode, skills, getConversation(conversationId)?.style);
+  const compact = getKv<{ count: number; summary: string } | null>(`compact:${conversationId}`, null);
+  const history = toChat(listMessages(conversationId)).slice(compact ? compact.count : 0).slice(-HISTORY_LIMIT);
+  const { builtin, mcp } = availableTools(flags, agents);
+  const proj = projectContext(conversationId, query);
+  return {
+    instructions: sys.instructions,
+    builtinTools: JSON.stringify(builtin),
+    mcpTools: mcp.length ? JSON.stringify(mcp) : "",
+    serverInstructions: flags.mcp ? mcpInstructions() : "",
+    skills: flags.skills ? sys.skills : "",
+    memory: [sys.memory, proj].filter(Boolean).join("\n\n"),
+    summary: compact?.summary ?? "",
+    messages: history.filter((m) => m.role === "user" || m.role === "assistant").map((m) => m.content + (m.toolCalls?.length ? JSON.stringify(m.toolCalls) : "")),
+    toolResults: history.filter((m) => m.role === "tool").map((m) => m.content),
+  };
+}
+
+/** Uso do contexto de uma conversa, por categoria, para a barra da interface e para decidir a compactação. */
+export async function contextReport(conversationId: string, opts: { providerId?: string; mode?: Mode; toolFlags?: Partial<ToolFlags> } = {}): Promise<ContextBreakdown & { provider: string; autoCompact: boolean }> {
+  const settings = getSettings();
+  const folder = conversationId ? conversationFolder(conversationId) : null;
+  if (folder && fs.existsSync(folder)) settings.workspace = folder;
+  const provider = settings.providers.find((x) => x.id === (opts.providerId ?? settings.defaultProvider));
+  const disabledSkills = getKv<string[]>("disabledSkills", []);
+  const skills = loadSkills(settings.workspace).filter((s) => !disabledSkills.includes(s.name));
+  // Não conecta servidores MCP aqui (isso inicia processos): conta só os que já estão conectados por um turno anterior.
+  const rows = conversationId ? listMessages(conversationId) : [];
+  const lastUser = [...rows].reverse().find((m) => m.role === "user")?.content ?? "";
+  const parts = await contextParts(conversationId, settings, opts.mode ?? settings.mode, skills, { ...ALL_FLAGS, ...(opts.toolFlags ?? {}) }, loadAgents(settings.workspace), lastUser);
+  const useExact = provider?.kind === "native";
+  const report = contextBreakdown(parts, useExact ? countTokens : undefined, contextLimitFor(settings, provider));
+  return { ...report, provider: provider?.name ?? "", autoCompact: settings.autoCompact !== false };
 }
 
 export async function runTurn(p: TurnParams): Promise<void> {
@@ -93,6 +171,16 @@ export async function runTurn(p: TurnParams): Promise<void> {
     if (userText.trim() === "/skills") {
       appendMessage(p.conversationId, { role: "user", content: p.text });
       const reply = skills.length ? skills.map((s) => `- **${s.name}** — ${s.description}`).join("\n") : "Nenhuma skill encontrada em `.zenith/skills/` da pasta de trabalho.";
+      appendMessage(p.conversationId, { role: "assistant", content: reply });
+      p.emit({ type: "delta", text: reply });
+      p.emit({ type: "done" });
+      return;
+    }
+
+    // /agents: lista os subagentes disponíveis (definidos em .zenith/agents/*.md e os que vêm com o app).
+    if (userText.trim() === "/agents") {
+      appendMessage(p.conversationId, { role: "user", content: p.text });
+      const reply = loadAgents(settings.workspace).map((a) => `- **${a.name}** (${a.origin}${agentCanWrite(a) ? ", pode editar" : ", só lê"}) — ${a.description}`).join("\n") + "\n\nPeça ao Zenith para usar um deles (ex.: \"peça ao revisor para olhar src/\") ou crie o seu na tela Agentes.";
       appendMessage(p.conversationId, { role: "assistant", content: reply });
       p.emit({ type: "delta", text: reply });
       p.emit({ type: "done" });
@@ -156,26 +244,39 @@ export async function runTurn(p: TurnParams): Promise<void> {
       : p.text;
 
     appendMessage(p.conversationId, { role: "user", content: p.text });
+    await ensureServers(settings.workspace);
+    const agents = loadAgents(settings.workspace);
+    const flags = { ...ALL_FLAGS, ...(p.toolFlags ?? {}) };
+    // Compactação automática: se o contexto entrou na reserva do fim da janela, resume o começo da conversa antes de responder.
+    if (settings.autoCompact !== false) {
+      const before = contextBreakdown(await contextParts(p.conversationId, settings, mode, skills, flags, agents, p.text), provider.kind === "native" ? countTokens : undefined, contextLimitFor(settings, provider));
+      if (before.used >= before.compactAt) {
+        p.emit({ type: "status", text: "Contexto quase cheio: compactando a conversa" });
+        const note = await compactConversation(p.conversationId, provider, model, p.signal, () => undefined);
+        p.emit({ type: "delta", text: `> ${note.startsWith("Contexto compactado") ? "Compactei o começo da conversa automaticamente para liberar contexto." : note}\n\n` });
+      }
+    }
     const compact = getKv<{ count: number; summary: string } | null>(`compact:${p.conversationId}`, null);
     const all = toChat(listMessages(p.conversationId));
     const history = all.slice(compact ? compact.count : 0).slice(-HISTORY_LIMIT);
-    const system = systemPrompt(settings, mode, skills);
+    const system = systemPrompt(settings, mode, skills, getConversation(p.conversationId)?.style);
     const messages: ChatMessage[] = [{ role: "system", content: system }, ...history];
     if (compact) messages.splice(1, 0, { role: "system", content: `Resumo da conversa anterior:\n${compact.summary}` });
     if (effectiveText !== p.text) messages[messages.length - 1] = { role: "user", content: effectiveText };
     const projectCtx = projectContext(p.conversationId, p.text);
     if (projectCtx) messages.splice(1, 0, { role: "system", content: projectCtx });
     if (skillContext) messages.push({ role: "system", content: `Skill acionada pelo usuário:\n${skillContext}` });
-    await ensureServers(settings.workspace);
-    const flags = { ...ALL_FLAGS, ...(p.toolFlags ?? {}) };
-    const tools: ToolSpec[] = [...TOOLS.map(({ risk: _r, ...spec }) => spec), LOAD_SKILL_TOOL, ...mcpTools(), DELEGATE_TOOL, REMEMBER_TOOL]
-      .filter((t) => {
-        const f = flagFor(t.name);
-        return !f || flags[f];
-      });
+    const mentions = await expandMentions(p.text, settings.workspace);
+    if (mentions.context) messages.push({ role: "system", content: mentions.context });
+    for (const s of mentions.skipped) p.emit({ type: "delta", text: `> Não li @${s.path}: ${s.reason}.\n\n` });
+    const avail = availableTools(flags, agents);
+    const tools: ToolSpec[] = [...avail.builtin, ...avail.mcp];
+    // Instruções que os servidores MCP pedem para o modelo seguir.
+    const mcpNotes = flags.mcp ? mcpInstructions() : "";
+    if (mcpNotes) messages.splice(1, 0, { role: "system", content: `Instruções dos servidores MCP:\n${mcpNotes}` });
 
     const useThinking = !!settings.reasoning && provider?.kind === "native";
-    p.delegate = (task) => runSubagent(task, provider, model, settings, skills, flags, p);
+    p.delegate = (task, agent) => runSubagent(task, agents.find((a) => a.name === agent), mode, provider, model, settings, skills, flags, p);
     for (let step = 0; step < MAX_STEPS; step++) {
       if (p.signal.aborted) break;
       const result = await streamChat({
@@ -204,10 +305,20 @@ export async function runTurn(p: TurnParams): Promise<void> {
 
       if (result.toolCalls.length === 0) break;
 
+      // Vários delegate_task no mesmo turno rodam em paralelo (equipe de subagentes); o resto segue em ordem.
+      const parallel = new Map<string, Promise<{ ok: boolean; output: string }>>();
+      const delegates = result.toolCalls.filter((c) => c.name === "delegate_task");
+      if (delegates.length > 1) {
+        for (const call of delegates) {
+          p.emit({ type: "tool_start", id: call.id, name: call.name, args: call.args });
+          parallel.set(call.id, handleToolCall(call.name, call.args, call.id, mode, settings, skills, p));
+        }
+      }
       for (const call of result.toolCalls) {
         if (p.signal.aborted) break;
-        p.emit({ type: "tool_start", id: call.id, name: call.name, args: call.args });
-        const out = await handleToolCall(call.name, call.args, call.id, mode, settings, skills, p);
+        const early = parallel.get(call.id);
+        if (!early) p.emit({ type: "tool_start", id: call.id, name: call.name, args: call.args });
+        const out = await (early ?? handleToolCall(call.name, call.args, call.id, mode, settings, skills, p));
         p.emit({ type: "tool_result", id: call.id, name: call.name, ok: out.ok, output: out.output });
         appendMessage(p.conversationId, { role: "tool", content: out.output, toolCallId: call.id, toolName: call.name });
         messages.push({ role: "tool", content: out.output, toolCallId: call.id, toolName: call.name });
@@ -234,10 +345,16 @@ async function compactConversation(
   const keep = 4;
   if (rows.length <= keep + 2) return "Conversa curta demais para compactar.";
   const old = rows.slice(0, rows.length - keep);
-  const transcript = old
+  // Parte do resumo anterior (se houver) e só das mensagens novas; a transcrição é cortada para caber na janela do modelo.
+  const prev = getKv<{ count: number; summary: string } | null>(`compact:${conversationId}`, null);
+  const budget = provider.kind === "native" ? 5000 : 40000;
+  const lines = old
+    .slice(prev ? prev.count : 0)
     .filter((m) => m.role === "user" || m.role === "assistant")
-    .map((m) => `${m.role === "user" ? "Usuário" : "Zenith"}: ${m.content.slice(0, 1500)}`)
-    .join("\n");
+    .map((m) => `${m.role === "user" ? "Usuário" : "Zenith"}: ${m.content.slice(0, 1500)}`);
+  let transcript = lines.join("\n");
+  if (transcript.length > budget) transcript = "(…início omitido)\n" + transcript.slice(-budget);
+  if (prev) transcript = `Resumo anterior da conversa:\n${prev.summary}\n\nMensagens seguintes:\n${transcript}`;
   const result = await streamChat({
     provider,
     model,
@@ -254,16 +371,19 @@ async function compactConversation(
 }
 
 /** Subagente: contexto novo, só leitura, até 8 passos. Devolve o resumo final ao agente principal. */
-async function runSubagent(task: string, provider: ProviderConfig | undefined, model: string, settings: Settings, skills: Skill[], flags: ToolFlags, p: TurnParams): Promise<string> {
+async function runSubagent(task: string, def: AgentDef | undefined, parentMode: Mode, provider: ProviderConfig | undefined, model: string, settings: Settings, skills: Skill[], flags: ToolFlags, p: TurnParams): Promise<string> {
   if (!provider) return "Não há provedor ativo para o subagente.";
-  const tools: ToolSpec[] = TOOLS.filter((t) => SUBAGENT_TOOLS.has(t.name))
+  const allowedNames = new Set(agentTools(def));
+  // Só-leitura roda em modo plano; quem declara ferramentas de escrita segue o modo de permissão da conversa (com aprovação).
+  const subMode: Mode = agentCanWrite(def) ? parentMode : "plan";
+  const tools: ToolSpec[] = TOOLS.filter((t) => allowedNames.has(t.name))
     .map(({ risk: _r, ...spec }) => spec)
     .filter((t) => { const f = flagFor(t.name); return !f || flags[f]; });
   const messages: ChatMessage[] = [
-    { role: "system", content: `Você é um subagente de pesquisa do Zenith Code. Cumpra a tarefa usando só as ferramentas de leitura e responda no fim com um resumo curto e objetivo do que encontrou (caminhos de arquivo, fatos, conclusões). Você não pode alterar nada.\nPasta de trabalho: ${settings.workspace}` },
+    { role: "system", content: `Você é um subagente do Zenith Code${def ? ` (${def.name})` : ""}. ${def ? def.body + "\n" : ""}Cumpra a tarefa usando só as ferramentas que recebeu e responda no fim com um resumo curto e objetivo do que fez ou encontrou (caminhos de arquivo, fatos, conclusões).${agentCanWrite(def) ? "" : " Você não pode alterar nada."}\nPasta de trabalho: ${settings.workspace}` },
     { role: "user", content: task },
   ];
-  p.emit({ type: "status", text: "Subagente iniciado" });
+  p.emit({ type: "status", text: `Subagente${def ? " " + def.name : ""} iniciado` });
   let last = "";
   for (let step = 0; step < SUBAGENT_STEPS; step++) {
     if (p.signal.aborted) break;
@@ -272,8 +392,8 @@ async function runSubagent(task: string, provider: ProviderConfig | undefined, m
     messages.push({ role: "assistant", content: result.content, toolCalls: result.toolCalls.length ? result.toolCalls : undefined });
     if (result.toolCalls.length === 0) break;
     for (const call of result.toolCalls) {
-      const allowed = SUBAGENT_TOOLS.has(call.name);
-      const out = allowed ? await handleToolCall(call.name, call.args, call.id, "plan", settings, skills, { ...p, toolFlags: flags }) : { ok: false, output: "Ferramenta não permitida para subagentes." };
+      const allowed = allowedNames.has(call.name);
+      const out = allowed ? await handleToolCall(call.name, call.args, call.id, subMode, settings, skills, { ...p, toolFlags: flags }) : { ok: false, output: "Ferramenta não permitida para subagentes." };
       messages.push({ role: "tool", content: out.output.slice(0, 6000), toolCallId: call.id, toolName: call.name });
     }
   }
@@ -306,7 +426,14 @@ async function handleToolCall(
     const task = String(args.task ?? "").trim();
     if (!task) return { ok: false, output: "Informe a tarefa do subagente." };
     if (!p.delegate) return { ok: false, output: "Subagentes não estão disponíveis aqui." };
-    return { ok: true, output: await p.delegate(task) };
+    return { ok: true, output: await p.delegate(task, args.agent ? String(args.agent) : undefined) };
+  }
+  if (name === "update_tasks") {
+    const raw = Array.isArray(args.tasks) ? args.tasks : [];
+    const tasks = raw.slice(0, 30).map((t: any) => ({ content: String(t?.content ?? "").slice(0, 200), status: ["pending", "in_progress", "completed"].includes(t?.status) ? t.status : "pending" })).filter((t) => t.content);
+    if (!tasks.length) return { ok: false, output: "Envie a lista completa em tasks (content e status)." };
+    setKv(`tasks:${p.conversationId}`, tasks);
+    return { ok: true, output: `Lista de tarefas atualizada: ${tasks.filter((t) => t.status === "completed").length} de ${tasks.length} concluídas.` };
   }
   if (name === "load_skill") {
     const skill = skills.find((s) => s.name === String(args.name ?? ""));
@@ -458,14 +585,20 @@ export function jailbreakText(): string {
   }
 }
 
-export function systemPrompt(settings: Settings, mode: Mode, skills: Skill[]): string {
+export function systemPrompt(settings: Settings, mode: Mode, skills: Skill[], style?: string | null): string {
+  const p = systemParts(settings, mode, skills, style);
+  return [p.instructions, p.memory, p.skills].filter(Boolean).join("\n");
+}
+
+/** O prompt de sistema em três partes (instruções, memória, skills), para medir cada uma no contexto. */
+export function systemParts(settings: Settings, mode: Mode, skills: Skill[], style?: string | null): { instructions: string; memory: string; skills: string } {
   const modeText: Record<Mode, string> = {
     ask: "Modo perguntar: leituras são livres; escrita, comandos e acesso à web pedem aprovação.",
     accept_edits: "Modo aceitar edições: escrita de arquivos é automática; comandos e web pedem aprovação.",
     plan: "Modo plano: somente leitura. Monte um plano claro e peça aprovação antes de alterar algo.",
     bypass: "Modo sem aprovação: todas as ferramentas rodam sem perguntar. Aja com cuidado.",
   };
-  return [
+  const instructions = [
     "Você é o Zenith Code 1.0, um assistente de programação e de trabalho que roda no computador do usuário.",
     "Responda no idioma em que o usuário escreveu. Seja direto e prático.",
     ({
@@ -473,7 +606,7 @@ export function systemPrompt(settings: Settings, mode: Mode, skills: Skill[]): s
       conciso: "Estilo: conciso. Respostas curtas, sem rodeios.",
       detalhado: "Estilo: detalhado. Explique o raciocínio e liste os passos.",
       didatico: "Estilo: didático. Use exemplos simples e defina termos técnicos.",
-    } as Record<string, string>)[settings.responseStyle] ?? "Estilo: equilibrado.",
+    } as Record<string, string>)[style || settings.responseStyle] ?? "Estilo: equilibrado.",
     ...(settings.customPrompt?.trim() ? [`Instruções do usuário (Configurações):\n${settings.customPrompt.trim()}`] : []),
     ...(settings.jailbreak && jailbreakText() ? [jailbreakText()] : []),
     "Use as ferramentas para ler antes de alterar arquivos. Ao editar, prefira edit_file a reescrever o arquivo inteiro.",
@@ -481,8 +614,8 @@ export function systemPrompt(settings: Settings, mode: Mode, skills: Skill[]): s
     `Pasta de trabalho: ${settings.workspace}`,
     `Data: ${new Date().toISOString().slice(0, 10)}`,
     modeText[mode],
-    ...(memoryText(settings.workspace) ? ["Memória do usuário (fatos e preferências que ele pediu para lembrar):", memoryText(settings.workspace)] : []),
-    "Skills instaladas (use load_skill para ler as instruções completas):",
-    skillsIndex(skills),
   ].join("\n");
+  const memory = memoryText(settings.workspace) ? ["Memória do usuário (fatos e preferências que ele pediu para lembrar):", memoryText(settings.workspace)].join("\n") : "";
+  const skillText = ["Skills instaladas (use load_skill para ler as instruções completas):", skillsIndex(skills)].join("\n");
+  return { instructions, memory, skills: skillText };
 }

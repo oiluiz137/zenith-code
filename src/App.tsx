@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { Conversation, Mode as PermMode, Settings, StoredMessage, StreamEvent } from "../server/types";
 import { api, streamChat, type AgentEdit, type Bootstrap, type Project } from "./api";
 import { ArtifactPreview, htmlBlocks } from "./components/ArtifactPreview";
@@ -12,8 +12,10 @@ import { SettingsModal, type Tab as SettingsTab } from "./components/SettingsMod
 import { Sidebar, type Mode as SessionMode, type View } from "./components/Sidebar";
 import { ViewRouter } from "./components/Views";
 import { askConfirm, askText, DialogHost } from "./components/Dialogs";
+const CodeEditor = lazy(() => import("./components/CodeEditor").then((m) => ({ default: m.CodeEditor })));
 
-const TEXT_EXT = /\.(md|txt|csv|json|ts|tsx|js|jsx|py|html|css|yml|yaml|xml|log|sql|sh|ps1)$/i;
+const DOC_EXT = /\.(pdf|docx|xlsx)$/i;
+const TEXT_EXT =/\.(md|txt|csv|json|ts|tsx|js|jsx|py|html|css|yml|yaml|xml|log|sql|sh|ps1)$/i;
 
 interface Live {
   text: string;
@@ -95,6 +97,7 @@ export default function App() {
   const [showPalette, setShowPalette] = useState(false);
   const [editProject, setEditProject] = useState<Project | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
+  const [editorPath, setEditorPath] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -170,8 +173,9 @@ export default function App() {
       setCtxPct(0);
       return;
     }
-    api.context(activeId).then((d) => setCtxPct((d.used / d.limit) * 100)).catch(() => setCtxPct(null));
-  }, [activeId, messages.length, streaming]);
+    api.context(activeId, providerId, toolFlags).then((d) => setCtxPct((d.used / d.limit) * 100)).catch(() => setCtxPct(null));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId, messages.length, streaming, providerId, JSON.stringify(toolFlags)]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -437,8 +441,24 @@ export default function App() {
     if (!files) return;
     const added: Attachment[] = [];
     for (const f of Array.from(files)) {
+      if (DOC_EXT.test(f.name)) {
+        if (f.size > 25_000_000) {
+          setError(`${f.name} é grande demais para anexar (limite de 25 MB).`);
+          continue;
+        }
+        try {
+          const bytes = new Uint8Array(await f.arrayBuffer());
+          let bin = "";
+          for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+          const { text } = await api.extractDocument(f.name, btoa(bin));
+          added.push({ name: f.name, content: text.length > 120_000 ? `${text.slice(0, 120_000)}\n… (documento cortado em 120 mil caracteres)` : text });
+        } catch (e) {
+          setError(`${f.name}: ${(e as Error).message}`);
+        }
+        continue;
+      }
       if (!TEXT_EXT.test(f.name)) {
-        setError(`Formato não suportado nesta versão: ${f.name}. Use arquivos de texto.`);
+        setError(`Formato não suportado: ${f.name}. Use texto, PDF, DOCX ou XLSX.`);
         continue;
       }
       if (f.size > 300_000) {
@@ -456,14 +476,14 @@ export default function App() {
 
   const skills = boot?.skills ?? [];
   // O limite de contexto medido é o do modelo local; em provedores de nuvem o círculo e o aviso não se aplicam.
-  const ctxShown = settings.providers.find((x) => x.id === providerId)?.kind === "native" ? ctxPct : null;
+  const ctxShown = ctxPct;
   const inChat = view === "chat";
   const showWelcome = inChat && messages.length === 0 && !streaming;
   const folderPath = folderOfActive || settings.workspace;
   const toolResults: Record<string, string> = {};
   for (const m of messages) if (m.role === "tool" && m.toolCallId) toolResults[m.toolCallId] = m.content;
   const lastAssistantId = [...messages].reverse().find((x) => x.role === "assistant" && x.content)?.id;
-  const viewTitle: Record<View, string> = { chat: "", projects: "Projetos", settings: "Configurações", automations: "Agendados", agents: "Agentes", artifacts: "Artefatos" };
+  const viewTitle: Record<View, string> = { chat: "", projects: "Projetos", settings: "Configurações", automations: "Agendados", agents: "Subagentes", artifacts: "Artefatos" };
   const title = inChat ? activeConversation?.title ?? (sessionMode === "chat" ? "Nova conversa" : "Nova sessão de código") : viewTitle[view];
 
   const openSettings = (tab?: SettingsTab) => { setSettingsTab(tab); if (view !== "settings") setPrevView(view); setView("settings"); };
@@ -475,6 +495,7 @@ export default function App() {
     { id: "projects", label: "Projetos", icon: "folder", run: () => setView("projects") },
     { id: "artifacts", label: "Artefatos", icon: "artifacts", run: () => setView("artifacts") },
     { id: "automations", label: "Agendados", icon: "clock", run: () => setView("automations") },
+    { id: "agents", label: "Subagentes", icon: "users", run: () => setView("agents") },
     { id: "plugins", label: "Plugins", icon: "puzzle", run: () => openSettings("plugins") },
     { id: "panel", label: "Mostrar ou ocultar painel", icon: "panel", hint: "Ctrl+J", run: () => setPanelOpen((v) => !v) },
     { id: "terminal", label: "Abrir terminal", icon: "terminal", run: () => openPanel("terminal") },
@@ -507,6 +528,11 @@ export default function App() {
     skills,
     contextPct: ctxShown,
     onContext: () => openPanel("visao"),
+    conversationId: activeId,
+    style: activeConversation?.style ?? "",
+    onStyle: activeId
+      ? (s: string) => void api.updateConversation(activeId, { style: s || null }).then(() => refreshConversations())
+      : undefined,
     onOpenView: (v: "projects" | "settings") => setView(v),
     onToast: setToast,
   };
@@ -531,6 +557,7 @@ export default function App() {
           else if (a === "projects") setView("projects");
           else if (a === "artifacts") setView("artifacts");
           else if (a === "automations") setView("automations");
+          else if (a === "agents") setView("agents");
           else if (a === "plugins") openSettings("plugins");
         }}
         onRename={renameConversation}
@@ -733,7 +760,7 @@ export default function App() {
                 {error && <div className="banner danger" onClick={() => setError("")} role="button" title="Clique para fechar">{error}</div>}
                 {ctxShown !== null && ctxShown >= 85 && !streaming && (
                   <div className="banner warn ctx-warn">
-                    <span className="grow">Contexto {ctxShown >= 100 ? "cheio" : "quase cheio"} ({Math.round(ctxShown)}%). As mensagens mais antigas deixam de caber. Compacte a sessão para resumir o início e continuar.</span>
+                    <span className="grow">Contexto {ctxShown >= 100 ? "cheio" : "quase cheio"} ({Math.round(ctxShown)}%). {settings.autoCompact !== false ? "O Zenith compacta sozinho ao enviar a próxima mensagem, ou você pode compactar agora." : "As mensagens mais antigas deixam de caber. Compacte a sessão para resumir o início e continuar."}</span>
                     <button className="btn sm" onClick={() => send("/compact")}>Compactar sessão</button>
                   </div>
                 )}
@@ -748,6 +775,7 @@ export default function App() {
             tab={panelTab}
             onTab={setPanelTab}
             conversationId={activeId}
+            toolFlags={toolFlags}
             folder={folderOfActive}
             workspace={settings.workspace}
             messages={messages}
@@ -761,6 +789,7 @@ export default function App() {
             onOpenSettings={() => openSettings("mcp")}
             providerId={providerId}
             model={model}
+            onOpenEditor={setEditorPath}
             edits={edits}
             onEditsChanged={loadEdits}
           />
@@ -775,6 +804,11 @@ export default function App() {
           onDeleted={() => { setEditProject(null); refreshProjects(); }}
           onClose={() => setEditProject(null)}
         />
+      )}
+      {editorPath && (
+        <Suspense fallback={<div className="overlay"><div className="modal dialog"><div className="modal-body">Carregando o editor…</div></div></div>}>
+          <CodeEditor key={editorPath} conversationId={activeId} initialPath={editorPath} theme={theme} onClose={() => setEditorPath(null)} onNotice={setToast} />
+        </Suspense>
       )}
       {preview && <ArtifactPreview html={preview} onClose={() => setPreview(null)} />}
       {toast && <div className="toast" role="status">{toast}</div>}

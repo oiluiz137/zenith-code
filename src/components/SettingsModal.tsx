@@ -3,6 +3,7 @@ import type { Mode, ProviderConfig, Settings } from "../../server/types";
 import { api } from "../api";
 import { Icon, type IconName } from "./Icons";
 import { MODE_LABELS } from "./Composer";
+import { PluginsPanel } from "./PluginsPanel";
 
 export type Tab = "geral" | "modelos" | "agente" | "memoria" | "skills" | "plugins" | "mcp" | "web" | "aparencia" | "idioma" | "atalhos" | "voz" | "dados" | "sobre";
 
@@ -132,6 +133,8 @@ export function SettingsModal({ settings, skills, hooks, theme, onTheme, onSaved
         customPrompt: draft.customPrompt,
         jailbreak: draft.jailbreak,
         reasoning: draft.reasoning,
+        contextWindow: draft.contextWindow,
+        autoCompact: draft.autoCompact,
         alwaysAllow: draft.alwaysAllow,
       });
       if (memory !== memoryLoaded) {
@@ -233,6 +236,10 @@ export function SettingsModal({ settings, skills, hooks, theme, onTheme, onSaved
                 <label className="field"><span>Máximo de tokens por resposta</span>
                   <input type="number" min={256} max={8192} step={256} value={draft.maxTokens} onChange={(e) => setDraft({ ...draft, maxTokens: Number(e.target.value) })} />
                 </label>
+                <label className="field"><span>Janela de contexto dos modelos de nuvem (tokens)</span>
+                  <input type="number" min={4096} max={2000000} step={1024} value={draft.contextWindow} onChange={(e) => setDraft({ ...draft, contextWindow: Number(e.target.value) })} />
+                  <small>Usada na barra de contexto e para decidir quando compactar. O modelo local usa a janela do próprio servidor (8192).</small>
+                </label>
                 <label className="field"><span>Temperatura · {draft.temperature.toFixed(2)}</span>
                   <input type="range" min={0} max={2} step={0.05} value={draft.temperature} onChange={(e) => setDraft({ ...draft, temperature: Number(e.target.value) })} />
                   <small>Mais alto: respostas mais variadas. Mais baixo: mais previsíveis.</small>
@@ -246,6 +253,12 @@ export function SettingsModal({ settings, skills, hooks, theme, onTheme, onSaved
                 <div>
                   <div className="grow"><div className="row-title">Raciocínio (pensar antes de responder)</div><small>Só no modelo local (Qwen3). O modelo escreve o raciocínio antes da resposta, que aparece recolhido em "Raciocínio". Melhora problemas difíceis, mas deixa cada resposta mais lenta.</small></div>
                   <button className={`switch ${draft.reasoning ? "on" : ""}`} onClick={() => setDraft({ ...draft, reasoning: !draft.reasoning })} role="switch" aria-checked={!!draft.reasoning} aria-label="Ligar o raciocínio" />
+                </div>
+              </div>
+              <div className="row-list">
+                <div>
+                  <div className="grow"><div className="row-title">Compactar o contexto sozinho</div><small>Quando a conversa entra na reserva de compactação (12% do fim da janela), o Zenith resume as mensagens antigas antes de responder, para não perder o fio.</small></div>
+                  <button className={`switch ${draft.autoCompact ? "on" : ""}`} onClick={() => setDraft({ ...draft, autoCompact: !draft.autoCompact })} role="switch" aria-checked={!!draft.autoCompact} aria-label="Compactar o contexto sozinho" />
                 </div>
               </div>
               <label className="field"><span>Instruções extras (somadas ao prompt de sistema)</span>
@@ -338,7 +351,7 @@ export function SettingsModal({ settings, skills, hooks, theme, onTheme, onSaved
 
           {tab === "plugins" && (
             <>
-              <p className="lead">No Zenith, um plugin é um pacote de skills (pasta com SKILL.md) ou um servidor MCP. Tudo roda localmente.</p>
+              <PluginsPanel />
               <div className="grid">
                 <div className="card">
                   <h3><span><Icon name="spark" size={16} /> Skills</span><span className="tag ok">{skills.length - disabled.length} ligadas</span></h3>

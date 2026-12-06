@@ -4,6 +4,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import type { ToolSpec, Settings } from "./types.ts";
 import { analyzeCsv } from "./tables.ts";
+import { searchProject } from "./projectsearch.ts";
+import { isDocument, extractDocumentFile } from "./documents.ts";
 
 export type Risk = "read" | "write" | "exec" | "network";
 
@@ -20,7 +22,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "read_file",
-    description: "Read a text file inside the workspace.",
+    description: "Read a text file inside the workspace. Also reads PDF (with [página N de M] markers, cite them), DOCX and XLSX documents as text.",
     risk: "read",
     parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
   },
@@ -29,6 +31,12 @@ export const TOOLS: ToolDef[] = [
     description: "Search for a text string in workspace files. Returns matching lines with file and line number.",
     risk: "read",
     parameters: { type: "object", properties: { query: { type: "string" }, path: { type: "string" } }, required: ["query"] },
+  },
+  {
+    name: "search_project",
+    description: "Find the most relevant passages of the project for a question or topic (ranked by relevance, accent- and camelCase-aware). Use it when you do not know which file to open. Returns file:lines and the passage.",
+    risk: "read",
+    parameters: { type: "object", properties: { query: { type: "string", description: "Words describing what you are looking for." } }, required: ["query"] },
   },
   {
     name: "analyze_csv",
@@ -129,7 +137,12 @@ export async function executeTool(name: string, args: Record<string, unknown>, s
       }
       case "read_file": {
         const file = resolveInside(ws, String(args.path ?? ""));
+        // PDF, DOCX e XLSX: lê o texto do documento (PDF vem com marcação de página para citar).
+        if (isDocument(file)) return { ok: true, output: clip(await extractDocumentFile(file)) };
         return { ok: true, output: clip(fs.readFileSync(file, "utf8")) };
+      }
+      case "search_project": {
+        return { ok: true, output: clip(searchProject(ws, String(args.query ?? ""))) };
       }
       case "analyze_csv": {
         const file = resolveInside(ws, String(args.path ?? ""));

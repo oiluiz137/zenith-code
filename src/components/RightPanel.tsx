@@ -7,7 +7,7 @@ import { Terminal } from "./Terminal";
 import { MODE_LABELS } from "./Composer";
 import { EditsReview } from "./EditsReview";
 import { GitPanel } from "./GitPanel";
-import type { AgentEdit } from "../api";
+import type { AgentEdit, ContextData } from "../api";
 
 export type PanelTab = "visao" | "terminal" | "tarefas" | "navegador" | "arquivos" | "alteracoes" | "auditoria";
 
@@ -37,7 +37,9 @@ interface Props {
   onNotice: (msg: string) => void;
   onOpenSettings: () => void;
   providerId: string;
+  toolFlags?: { web: boolean; mcp: boolean; skills: boolean; exec: boolean };
   model: string;
+  onOpenEditor: (path: string) => void;
   edits: AgentEdit[];
   onEditsChanged: () => void;
 }
@@ -59,10 +61,10 @@ export function RightPanel(p: Props) {
         {p.tab === "visao" && (
           <Overview {...p} onOpenFile={(path) => { setOpenFile(path); p.onTab("arquivos"); }} />
         )}
-        {p.tab === "terminal" && <div className="rpad"><Terminal onClose={() => p.onTab("visao")} inline /></div>}
+        {p.tab === "terminal" && <div className="rpad"><Terminal onClose={() => p.onTab("visao")} inline conversationId={p.conversationId} /></div>}
         {p.tab === "tarefas" && <div className="rpad"><JobsView conversationId={p.conversationId} onNotice={p.onNotice} /></div>}
         {p.tab === "navegador" && <BrowserView messages={p.messages} />}
-        {p.tab === "arquivos" && <div className="rpad"><FilesView base={p.folder || p.workspace} openPath={openFile} /></div>}
+        {p.tab === "arquivos" && <div className="rpad"><FilesView base={p.folder || p.workspace} conversationId={p.conversationId} openPath={openFile} onEdit={p.onOpenEditor} /></div>}
         {p.tab === "alteracoes" && (
           <div className="rpad">
             <h4 className="rsub">Edições do agente</h4>
@@ -88,7 +90,7 @@ function shortPath(p: string): string {
   return parts.length > 3 ? `${parts[0]}\\…\\${parts.slice(-2).join("\\")}` : p;
 }
 
-const CTX_COLORS = ["#4f8ef7", "#e0703a", "#2fb38a", "#d9a03f", "#9b8cf2"];
+
 
 function Overview(p: Props & { onOpenFile: (path: string) => void }) {
   const base = p.folder || p.workspace;
@@ -108,7 +110,7 @@ function Overview(p: Props & { onOpenFile: (path: string) => void }) {
 
       <section className="rsec">
         <h4>Contexto</h4>
-        <ContextView conversationId={p.conversationId} messages={p.messages} streaming={p.streaming} onCompact={p.onCompact} />
+        <ContextView conversationId={p.conversationId} messages={p.messages} streaming={p.streaming} onCompact={p.onCompact} providerId={p.providerId} toolFlags={p.toolFlags} />
       </section>
 
       <section className="rsec">
@@ -135,33 +137,53 @@ function Overview(p: Props & { onOpenFile: (path: string) => void }) {
   );
 }
 
-function ContextView({ conversationId, messages, streaming, onCompact }: { conversationId: string | null; messages: StoredMessage[]; streaming: boolean; onCompact: () => void }) {
-  const [data, setData] = useState<{ limit: number; used: number; exact?: boolean; categories: { label: string; tokens: number }[] } | null>(null);
+const CTX_COLOR_BY_KEY: Record<string, string> = {
+  messages: "#4f8ef7",
+  toolResults: "#e0703a",
+  summary: "#8f7ae8",
+  builtinTools: "#2fb38a",
+  mcpTools: "#16a4b8",
+  instructions: "#d9a03f",
+  skills: "#c76bb1",
+  serverInstructions: "#7a8aa0",
+  memory: "#6fae3d",
+};
+
+function ContextView({ conversationId, messages, streaming, onCompact, providerId, toolFlags }: { conversationId: string | null; messages: StoredMessage[]; streaming: boolean; onCompact: () => void; providerId: string; toolFlags?: { web: boolean; mcp: boolean; skills: boolean; exec: boolean } }) {
+  const [data, setData] = useState<ContextData | null>(null);
+  const flagsKey = JSON.stringify(toolFlags ?? null);
   useEffect(() => {
     if (!conversationId) {
       setData(null);
       return;
     }
-    api.context(conversationId).then(setData).catch(() => setData(null));
-  }, [conversationId, messages.length, streaming]);
+    api.context(conversationId, providerId, toolFlags).then(setData).catch(() => setData(null));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationId, messages.length, streaming, providerId, flagsKey]);
   if (!conversationId) return <p className="hint">Envie uma mensagem para ver o uso de contexto.</p>;
   if (!data) return <p className="hint">Carregando…</p>;
   const pct = Math.min(100, (data.used / data.limit) * 100);
-  const used = data.categories.filter((c) => c.label !== "Espaço livre");
-  const free = data.categories.find((c) => c.label === "Espaço livre");
+  const share = (t: number) => `${((t / data.limit) * 100).toFixed(1).replace(".", ",")}%`;
+  const colorOf = (key: string) => CTX_COLOR_BY_KEY[key] ?? "#999";
+  const real = data.categories.filter((c) => c.key !== "buffer" && c.key !== "free");
+  const buffer = data.categories.find((c) => c.key === "buffer");
+  const free = data.categories.find((c) => c.key === "free");
+  const inBuffer = data.used >= data.compactAt;
   return (
     <>
       <div className="ctx-head"><strong>{pct.toFixed(0)}% usado</strong><span className="muted">{fmtTokens(data.used)} / {fmtTokens(data.limit)}</span></div>
       <div className="ctx-bar" role="img" aria-label={`${pct.toFixed(0)}% do contexto usado`}>
-        {used.map((c, i) => <span key={c.label} style={{ width: `${(c.tokens / data.limit) * 100}%`, background: CTX_COLORS[i % CTX_COLORS.length] }} />)}
+        {real.map((c) => <span key={c.key} title={`${c.label}: ${fmtTokens(c.tokens)}`} style={{ width: `${(c.tokens / data.limit) * 100}%`, background: colorOf(c.key) }} />)}
+        <span className="ctx-free" style={{ flex: 1 }} />
+        {buffer && <span className="ctx-buffer" title={`Reserva de compactação: ${fmtTokens(buffer.tokens)}`} style={{ width: `${(buffer.tokens / data.limit) * 100}%` }} />}
       </div>
       <div className="ctx-list">
-        {used.map((c, i) => (
-          <div key={c.label} className="ctx-row">
-            <span className="sq" style={{ background: CTX_COLORS[i % CTX_COLORS.length] }} />
+        {real.map((c) => (
+          <div key={c.key} className="ctx-row">
+            <span className="sq" style={{ background: colorOf(c.key) }} />
             <span className="grow">{c.label}</span>
             <span className="num">{fmtTokens(c.tokens)}</span>
-            <span className="num pct">{((c.tokens / data.limit) * 100).toFixed(1).replace(".", ",")}%</span>
+            <span className="num pct">{share(c.tokens)}</span>
           </div>
         ))}
         {free && (
@@ -169,18 +191,26 @@ function ContextView({ conversationId, messages, streaming, onCompact }: { conve
             <span className="sq free" />
             <span className="grow">Espaço livre</span>
             <span className="num">{fmtTokens(free.tokens)}</span>
-            <span className="num pct">{((free.tokens / data.limit) * 100).toFixed(1).replace(".", ",")}%</span>
+            <span className="num pct">{share(free.tokens)}</span>
+          </div>
+        )}
+        {buffer && (
+          <div className="ctx-row" title="Parte do fim da janela guardada para o resumo. Ao entrar nela, o Zenith compacta a conversa.">
+            <span className="sq buffer" />
+            <span className="grow">Reserva de compactação</span>
+            <span className="num">{fmtTokens(buffer.tokens)}</span>
+            <span className="num pct">{share(buffer.tokens)}</span>
           </div>
         )}
       </div>
+      {inBuffer && <p className="hint">O contexto entrou na reserva. {data.autoCompact ? "O Zenith vai compactar a conversa ao enviar a próxima mensagem." : "A compactação automática está desligada: compacte a sessão para continuar."}</p>}
       <div className="rrow ctx-foot">
-        <span className="grow muted small" title={data.exact ? "Contado com o tokenizador do modelo carregado" : "O modelo local ainda não foi carregado; a contagem usa caracteres ÷ 4"}>{data.exact ? "Contagem exata do modelo" : "Estimativa (caracteres ÷ 4)"}</span>
+        <span className="grow muted small" title={data.exact ? "Contado com o tokenizador do modelo carregado" : "Estimativa por caracteres ÷ 4 (a contagem exata só existe para o modelo local carregado)"}>{data.exact ? "Contagem exata do modelo" : "Estimativa (caracteres ÷ 4)"} · {data.provider}</span>
         <button className="btn sm" onClick={onCompact} disabled={streaming}>Compactar sessão</button>
       </div>
     </>
   );
 }
-
 function Connectors({ onOpenSettings }: { onOpenSettings: () => void }) {
   const [list, setList] = useState<{ name: string; tools: string[]; error?: string }[] | null>(null);
   useEffect(() => {
@@ -356,8 +386,30 @@ function JobsView({ conversationId, onNotice }: { conversationId: string | null;
     onNotice("Tarefa iniciada em segundo plano.");
     load();
   }
+  const [todo, setTodo] = useState<{ content: string; status: "pending" | "in_progress" | "completed" }[]>([]);
+  useEffect(() => {
+    if (!conversationId) {
+      setTodo([]);
+      return;
+    }
+    const loadTodo = () => api.tasks(conversationId).then(setTodo).catch(() => undefined);
+    loadTodo();
+    const t = setInterval(loadTodo, 2500);
+    return () => clearInterval(t);
+  }, [conversationId]);
   return (
     <>
+      {todo.length > 0 && (
+        <div className="todo-list" aria-label="Lista de tarefas do agente">
+          <div className="menu-label">Lista de tarefas ({todo.filter((t) => t.status === "completed").length}/{todo.length})</div>
+          {todo.map((t, i) => (
+            <div key={i} className={`todo ${t.status}`}>
+              <span className="todo-mark" aria-hidden="true">{t.status === "completed" ? "✓" : t.status === "in_progress" ? "▶" : "○"}</span>
+              <span className="grow">{t.content}</span>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="rrow">
         <input className="grow" value={cmd} onChange={(e) => setCmd(e.target.value)} placeholder="ex.: npm run dev" onKeyDown={(e) => e.key === "Enter" && start()} aria-label="Comando" />
         <button className="btn sm" onClick={start} disabled={!cmd.trim()}>Iniciar</button>
@@ -378,7 +430,7 @@ function JobsView({ conversationId, onNotice }: { conversationId: string | null;
   );
 }
 
-function FilesView({ base, openPath }: { base: string; openPath: string | null }) {
+function FilesView({ base, conversationId, openPath, onEdit }: { base: string; conversationId: string | null; openPath: string | null; onEdit: (path: string) => void }) {
   const [path, setPath] = useState("");
   const [entries, setEntries] = useState<{ name: string; dir: boolean; path: string }[]>([]);
   const [file, setFile] = useState<{ path: string; content: string } | null>(null);
@@ -388,10 +440,10 @@ function FilesView({ base, openPath }: { base: string; openPath: string | null }
     setFile(null);
   }, [base]);
   useEffect(() => {
-    if (openPath) api.file(openPath).then(setFile).catch((x) => setErr((x as Error).message));
+    if (openPath) api.file(openPath, conversationId ?? undefined).then(setFile).catch((x) => setErr((x as Error).message));
   }, [openPath]);
   useEffect(() => {
-    api.files(path).then((r) => { setEntries(r.entries); setErr(""); }).catch((e) => setErr((e as Error).message));
+    api.files(path, conversationId ?? undefined).then((r) => { setEntries(r.entries); setErr(""); }).catch((e) => setErr((e as Error).message));
   }, [path, base]);
   return (
     <>
@@ -404,7 +456,7 @@ function FilesView({ base, openPath }: { base: string; openPath: string | null }
       </div>
       <div className="tree-small">
         {entries.map((e) => (
-          <button key={e.path} className={file?.path === e.path ? "on" : ""} onClick={() => (e.dir ? setPath(e.path) : api.file(e.path).then(setFile).catch((x) => setErr((x as Error).message)))}>
+          <button key={e.path} className={file?.path === e.path ? "on" : ""} onClick={() => (e.dir ? setPath(e.path) : api.file(e.path, conversationId ?? undefined).then(setFile).catch((x) => setErr((x as Error).message)))}>
             <Icon name={e.dir ? "folder" : "doc"} size={14} /> {e.name}
           </button>
         ))}
@@ -412,7 +464,7 @@ function FilesView({ base, openPath }: { base: string; openPath: string | null }
       </div>
       {file && (
         <div className="file-view">
-          <div className="rrow"><strong className="grow ellipsis">{file.path}</strong><button className="link" onClick={() => setFile(null)}>Fechar</button></div>
+          <div className="rrow"><strong className="grow ellipsis">{file.path}</strong><button className="link" onClick={() => onEdit(file.path)}>Abrir no editor</button><button className="link" onClick={() => setFile(null)}>Fechar</button></div>
           <pre className="job-out tall">{file.content.slice(0, 8000)}</pre>
         </div>
       )}

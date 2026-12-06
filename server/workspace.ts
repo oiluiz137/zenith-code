@@ -1,6 +1,6 @@
 // Funções de ambiente da pasta de trabalho: escolher pasta, git, tarefas em segundo plano.
 import fs from "node:fs";
-import path from "node:path";
+
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
@@ -156,6 +156,71 @@ export function contextCategories(
       { label: "Resultados de ferramentas", tokens: tools },
       { label: "Instruções e skills", tokens: system },
       { label: "Espaço livre", tokens: Math.max(0, limit - used) },
+    ],
+  };
+}
+
+// ---------- Contexto detalhado ----------
+
+/** Parte do fim da janela reservada para o resumo da compactação (o Zenith compacta ao entrar nela). */
+export const COMPACT_BUFFER_PCT = 0.12;
+
+export interface ContextParts {
+  /** Instruções do sistema (prompt base, estilo, instruções do usuário, modo). */
+  instructions: string;
+  /** Definições das ferramentas internas, como o modelo as recebe (JSON). */
+  builtinTools: string;
+  mcpTools: string;
+  /** Instruções que os servidores MCP pedem para seguir. */
+  serverInstructions: string;
+  skills: string;
+  /** Memória do usuário e contexto do projeto. */
+  memory: string;
+  /** Resumo gerado pela última compactação. */
+  summary: string;
+  messages: string[];
+  toolResults: string[];
+}
+
+export interface ContextBreakdown {
+  limit: number;
+  /** Tokens ocupados (sem a reserva de compactação). */
+  used: number;
+  exact: boolean;
+  /** Reserva do fim da janela para a compactação. */
+  buffer: number;
+  /** A partir daqui (used >= compactAt) o Zenith compacta antes de responder. */
+  compactAt: number;
+  categories: { key: string; label: string; tokens: number }[];
+}
+
+export function contextBreakdown(parts: ContextParts, count: ((s: string) => number | null) | undefined, limit: number): ContextBreakdown {
+  const exact = !!count && count("") !== null;
+  const est = (s: string) => (s ? (exact ? count!(s) ?? Math.ceil(s.length / 4) : Math.ceil(s.length / 4)) : 0);
+  const sum = (xs: string[]) => xs.reduce((n, s) => n + est(s), 0);
+  const rows: { key: string; label: string; tokens: number }[] = [
+    { key: "messages", label: "Mensagens", tokens: sum(parts.messages) },
+    { key: "toolResults", label: "Resultados de ferramentas", tokens: sum(parts.toolResults) },
+    { key: "summary", label: "Resumo da compactação", tokens: est(parts.summary) },
+    { key: "builtinTools", label: "Ferramentas do sistema", tokens: est(parts.builtinTools) },
+    { key: "mcpTools", label: "Ferramentas MCP", tokens: est(parts.mcpTools) },
+    { key: "instructions", label: "Instruções do sistema", tokens: est(parts.instructions) },
+    { key: "skills", label: "Skills", tokens: est(parts.skills) },
+    { key: "serverInstructions", label: "Instruções dos servidores MCP", tokens: est(parts.serverInstructions) },
+    { key: "memory", label: "Arquivos de memória e projeto", tokens: est(parts.memory) },
+  ];
+  const used = rows.reduce((n, r) => n + r.tokens, 0);
+  const buffer = Math.round(limit * COMPACT_BUFFER_PCT);
+  return {
+    limit,
+    used,
+    exact,
+    buffer,
+    compactAt: limit - buffer,
+    categories: [
+      ...rows.filter((r) => r.tokens > 0 || ["messages", "instructions", "builtinTools"].includes(r.key)),
+      { key: "buffer", label: "Reserva de compactação", tokens: buffer },
+      { key: "free", label: "Espaço livre", tokens: Math.max(0, limit - used - buffer) },
     ],
   };
 }

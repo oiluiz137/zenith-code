@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { BUNDLED_SKILLS } from "./paths.ts";
+import { pluginSubdirs } from "./plugins.ts";
 
 export interface Skill {
   name: string;
@@ -12,7 +13,7 @@ export interface Skill {
 }
 
 export function loadSkills(workspace: string): Skill[] {
-  const roots = [path.join(workspace, ".zenith", "skills"), BUNDLED_SKILLS];
+  const roots = [path.join(workspace, ".zenith", "skills"), BUNDLED_SKILLS, ...pluginSubdirs("skills")];
   const found: Skill[] = [];
   for (const root of roots) {
     if (!fs.existsSync(root)) continue;

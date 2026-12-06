@@ -2,7 +2,7 @@
 // Não há servidor, porta nem processo externo. Os modelos ficam na pasta models/.
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+
 import { getLlama, LlamaCompletion, type Llama, type LlamaModel, type LlamaContext } from "node-llama-cpp";
 import type { ChatMessage, ToolCall, ToolSpec } from "./types.ts";
 
