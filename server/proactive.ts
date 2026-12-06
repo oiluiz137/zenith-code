@@ -10,7 +10,8 @@ export type ProactiveLevel = "leve" | "normal" | "intensa";
 export const PROACTIVE_LEVELS: ProactiveLevel[] = ["leve", "normal", "intensa"];
 /** Texto com que o modelo confirma a conferência; a resposta que começa com ele encerra o ciclo. */
 export const CONFIRMED_MARK = "✔ Conferido";
-
+/** Marca com que o modelo avisa que o pedido não exige trabalho (conversa, pergunta simples): o ciclo não interfere. */
+export const DIRECT_MARK = "[DIRETO]";
 export interface ProactiveConfig {
   enabled: boolean;
   level: ProactiveLevel;
@@ -31,11 +32,31 @@ const WORK_VERBS = /\b(crie|criar|cria|faca|fazer|escreva|escrever|implemente|im
 const FILE_WORDS = /\b(arquivo|arquivos|pasta|projeto|codigo|script|pagina|site|app|aplicativo|jogo|funcao|classe|teste|testes|readme|documento|relatorio|file|files|folder|project|code|page|game|function|class|test|tests|document|report)\b/;
 const DONE_WORDS = /\b(pronto|feito|concluido|concluida|criei|criado|criada|implementei|implementado|terminei|finalizei|resolvido|done|created|finished|implemented|completed)\b/;
 
-/** O pedido é de trabalho (criar, corrigir, analisar...)? Saudações e perguntas curtas respondem direto. */
+const GREETING = /^(oi+|ola|opa|e ai|eae|bom dia|boa tarde|boa noite|obrigad[oa]|valeu|vlw|ok|okay|beleza|certo|entendi|tchau|hi|hello|hey|thanks|thank you|thx)\b[\s!.,?]*$/;
+const QUESTION_START = /^(qual|quais|quem|quando|onde|por ?que|porque|como|o que|oque|quanto|quantos|quantas|que |sera que|what|who|why|when|where|how|which|is |are |can |does |do )/;
+/** Limite (em caracteres) de uma pergunta ainda considerada simples. */
+const SIMPLE_QUESTION_MAX = 120;
+
+/**
+ * O app deve acionar o modo proativo para este pedido? Por padrão SIM: só ficam de fora
+ * - comandos (`/...`), saudações e agradecimentos;
+ * - mensagens muito curtas (até 4 palavras) que não pedem trabalho nem falam de arquivos;
+ * - perguntas simples (curtas, sem falar de arquivos, código ou projeto, e que não começam com um verbo de trabalho).
+ * Qualquer outra coisa, inclusive um pedido sem verbo de trabalho, é tratada como trabalho.
+ */
 export function wantsWork(text: string): boolean {
   const t = norm(text).replace(/\s+/g, " ").trim();
   if (!t || t.startsWith("/")) return false;
-  return WORK_VERBS.test(t);
+  if (GREETING.test(t)) return false;
+  const first = t.split(" ")[0].replace(/[^a-z]/g, "");
+  const startsWithVerb = WORK_VERBS.test(first);
+  const hasFiles = FILE_WORDS.test(t);
+  const hasWork = WORK_VERBS.test(t) || hasFiles;
+  const words = t.split(" ").length;
+  if (words <= 4 && !hasWork) return false;
+  const isQuestion = t.endsWith("?") || QUESTION_START.test(t);
+  if (isQuestion && t.length <= SIMPLE_QUESTION_MAX && !hasFiles && !startsWithVerb) return false;
+  return true;
 }
 
 /** O pedido fala de arquivos, código ou projeto (então "feito" sem ferramenta é suspeito). */
@@ -62,7 +83,7 @@ export interface Assessment {
 export function assessReply(input: { request: string; reply: string; toolsUsed: number }): Assessment {
   const reply = input.reply.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
   if (!reply) return { ok: false, reason: "a resposta veio vazia" };
-  if (reply.startsWith(CONFIRMED_MARK)) return { ok: true };
+  if (reply.startsWith(CONFIRMED_MARK) || reply.startsWith(DIRECT_MARK)) return { ok: true };
   if (tokens(reply).length >= 3 && overlapWithRequest(input.request, reply) >= 0.85 && reply.length <= input.request.length * 1.5 + 40) {
     return { ok: false, reason: "a resposta só repete o pedido, sem entregar nada novo" };
   }
@@ -97,6 +118,7 @@ export const PROACTIVE_SYSTEM = [
   "- Use as ferramentas para fazer o trabalho (criar e editar arquivos, ler, pesquisar, rodar comandos) e confira o resultado antes de dizer que terminou.",
   "- Nunca repita o pedido do usuário como resposta e nunca diga que terminou sem ter feito. Se algo falhar, tente outro caminho.",
   "- Ao final, resuma o que foi feito e o que não foi verificado.",
+  `- Você decide quando NÃO usar este modo: se o pedido for só conversa, uma pergunta simples ou curta, ou uma explicação que não exige arquivos nem ferramentas, comece a resposta com ${DIRECT_MARK} e responda normalmente, sem plano e sem conferência.`,
 ].join("\n");
 
 /** Mensagem que manda o modelo refazer depois de uma resposta rejeitada. */

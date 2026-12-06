@@ -114,11 +114,25 @@ export default function App() {
       setProviderId(b.settings.defaultProvider);
       setModel(b.settings.defaultModel);
       setPermMode(b.settings.mode);
+      choiceSaved.current = `${b.settings.defaultProvider}|${b.settings.defaultModel}|${b.settings.mode}`;
+      choiceReady.current = true;
     }).catch((e) => setError((e as Error).message));
     api.projects().then(setProjects).catch(() => undefined);
     api.runtime().then(setRuntime).catch(() => undefined);
     api.feedback().then(setFeedbackMap).catch(() => undefined);
   }, []);
+
+  // Lembra a última escolha de provedor, modelo e modo de permissão no servidor (a porta do app muda a cada abertura,
+  // então o armazenamento do navegador não serve). Vale ao fechar o app, atualizar a página e abrir nova conversa.
+  const choiceSaved = useRef("");
+  const choiceReady = useRef(false);
+  useEffect(() => {
+    if (!choiceReady.current || !providerId || !model) return;
+    const key = `${providerId}|${model}|${permMode}`;
+    if (key === choiceSaved.current) return;
+    choiceSaved.current = key;
+    api.saveSettings({ defaultProvider: providerId, defaultModel: model, mode: permMode }).then(setSettings).catch(() => undefined);
+  }, [providerId, model, permMode]);
 
   useEffect(() => {
     if (!providerId) return;

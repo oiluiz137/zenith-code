@@ -63,7 +63,17 @@ const lastText = (req: (typeof requests)[number]) => req.messages.map((m) => m.c
 
 test("wantsWork separa pedido de trabalho de conversa e pergunta curta", () => {
   for (const t of ["Crie um site de receitas", "corrija o bug no login", "Analise o arquivo data.csv", "implement a todo list", "Escreva um resumo do texto"]) assert.equal(pro.wantsWork(t), true, t);
-  for (const t of ["oi", "Quem é você?", "qual a capital da França?", "obrigado!", "/compact", ""]) assert.equal(pro.wantsWork(t), false, t);
+  for (const t of ["oi", "Quem é você?", "qual a capital da França?", "obrigado!", "/compact", "", "ok", "bom dia!", "Qual a diferença entre TCP e UDP?", "o que é uma API?", "me explica isso"]) assert.equal(pro.wantsWork(t), false, t);
+});
+
+test("wantsWork: por padrão ativa; só pergunta simples, conversa muito curta e saudação ficam de fora", () => {
+  // Pedidos sem verbo de trabalho, mas longos ou sobre arquivos, agora ativam.
+  for (const t of ["Preciso de um site de receitas com três páginas e login", "Quero uma ferramenta para renomear fotos em lote por data", "Crie um site", "o projeto precisa de testes", "Como faço para criar um site de receitas completo com login, banco de dados e painel administrativo para o usuário?", "Explique o código do arquivo server.ts"]) assert.equal(pro.wantsWork(t), true, t);
+});
+
+test("assessReply aceita a resposta marcada [DIRETO] pelo modelo, mesmo curta", () => {
+  assert.equal(pro.assessReply({ request: "Preciso de ajuda com o meu dia hoje, pode conversar?", reply: `${pro.DIRECT_MARK} Claro! Sobre o que quer falar?`, toolsUsed: 0 }).ok, true);
+  assert.match(pro.PROACTIVE_SYSTEM, /\[DIRETO\]/);
 });
 
 test("assessReply rejeita vazia, eco do pedido, curta demais e 'pronto' sem ferramenta", () => {
@@ -173,6 +183,14 @@ test("remover modelo local: apaga só .gguf de models/ e recusa caminhos", async
   assert.equal((await native.removeLocalModel("teste-remover.gguf")).ok, true);
   assert.ok(!fs.existsSync(f));
   assert.equal((await native.removeLocalModel("teste-remover.gguf")).ok, false);
+});
+
+test("loop: o modelo escolhe não ativar com [DIRETO] e a resposta é aceita sem rodadas extras", async () => {
+  reset([{ content: `${pro.DIRECT_MARK} Claro, vamos conversar.` }]);
+  const r = await ask("Estou com muita coisa na cabeça hoje e queria conversar um pouco com você sobre o meu dia");
+  assert.equal(r.error, undefined);
+  assert.equal(requests.length, 1);
+  assert.match(lastText(requests[0]), /\[DIRETO\]/, "o modelo recebe a regra de quando não ativar");
 });
 
 test("/direto desliga o modo na conversa e /proativo liga de novo", async () => {

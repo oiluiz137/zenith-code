@@ -17,7 +17,7 @@ import { runHooks } from "./hooks.ts";
 import { callMcpTool, ensureServers, mcpTools, mcpInstructions } from "./mcp.ts";
 import { contextBreakdown, type ContextParts, type ContextBreakdown } from "./workspace.ts";
 import { doctorReport } from "./doctor.ts";
-import { proactiveConfig, wantsWork, assessReply, verifyWrites, rejectionMessage, reviewMessage, PROACTIVE_SYSTEM, CONFIRMED_MARK } from "./proactive.ts";
+import { proactiveConfig, wantsWork, assessReply, verifyWrites, rejectionMessage, reviewMessage, PROACTIVE_SYSTEM, CONFIRMED_MARK, DIRECT_MARK } from "./proactive.ts";
 import { activeContextSize, countTokens, stripThinking } from "./native.ts";
 import { revealSecret } from "./secrets.ts";
 
@@ -344,7 +344,9 @@ export async function runTurn(p: TurnParams): Promise<void> {
         if (!proActive || p.signal.aborted) break;
         const verdict = assessReply({ request: effectiveText, reply: result.content, toolsUsed });
         const problem = verdict.ok ? verifyWrites(settings.workspace, written) : verdict.reason ?? null;
-        const confirmed = result.content.trim().startsWith(CONFIRMED_MARK);
+        const clean = result.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+        // [DIRETO]: o próprio modelo avisou que o pedido não exigia trabalho; o ciclo não interfere.
+        const confirmed = clean.startsWith(CONFIRMED_MARK) || clean.startsWith(DIRECT_MARK);
         if (problem) {
           if (proRounds >= pro.rounds) {
             p.emit({ type: "delta", text: `\n\n> Modo proativo: parei após ${pro.rounds} rodada(s) extra(s) e o resultado ainda tem um problema: ${problem}. Revise antes de usar.\n` });

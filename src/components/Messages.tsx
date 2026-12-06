@@ -75,7 +75,9 @@ export function linkCitations(text: string): string {
 /** Separa o raciocínio guardado no começo da resposta (<think>…</think>) do texto final. */
 export function splitThinking(content: string): { thinking: string; text: string } {
   const m = /^\s*<think>([\s\S]*?)<\/think>\s*/.exec(content);
-  return m ? { thinking: m[1].trim(), text: content.slice(m[0].length) } : { thinking: "", text: content };
+  const out = m ? { thinking: m[1].trim(), text: content.slice(m[0].length) } : { thinking: "", text: content };
+  // [DIRETO] é a marca com que o modelo avisa ao modo proativo que o pedido não exige trabalho; não é para o usuário.
+  return { ...out, text: out.text.replace(/^\s*\[DIRETO\]\s*/, "") };
 }
 
 function Thinking({ text, live = false }: { text: string; live?: boolean }) {
@@ -271,7 +273,7 @@ export function LiveAssistant({ text, thinking = "", tools, perms, onAnswer }: {
       {tools.length > 0 && <ToolGroup calls={tools} />}
       {perms.map((p) => <PermissionCard key={p.id} p={p} onAnswer={onAnswer} />)}
       {thinking && !text && <Thinking text={thinking} live />}
-      {text ? <div className="body"><Markdown text={text} /></div> : thinking ? null : <div className="typing"><span /><span /><span /></div>}
+      {text.replace(/^\s*\[DIRETO\]\s*/, "") ? <div className="body"><Markdown text={text.replace(/^\s*\[DIRETO\]\s*/, "")} /></div> : thinking ? null : <div className="typing"><span /><span /><span /></div>}
     </div>
   );
 }
