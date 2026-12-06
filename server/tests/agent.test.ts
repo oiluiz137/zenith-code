@@ -158,6 +158,29 @@ test("loop: conversa e perguntas respondem direto, sem rodadas extras", async ()
   assert.equal(requests.length, 1);
 });
 
+test("fases do modelo: lendo o prompt, escrevendo, ferramenta e de novo lendo e escrevendo", async () => {
+  reset([{ content: "Vou ler o arquivo.", tool: { name: "list_dir", args: { path: "." } } }, { content: "Listei a pasta." }]);
+  const r = await ask("liste a pasta de trabalho");
+  const phases = r.events.filter((e) => e.type === "phase").map((e) => `${(e as { phase?: string }).phase}${(e as { tool?: string }).tool ? ":" + (e as { tool?: string }).tool : ""}`);
+  assert.deepEqual(phases.slice(0, 5), ["reading", "writing", "tool:list_dir", "reading", "writing"]);
+  assert.ok(!phases.includes("loading"), "provedor de nuvem não tem carga de modelo");
+});
+
+test("prompt enxuto para modelo local: índice de skills com descrição curta e limite de itens", async () => {
+  const { skillsIndex } = await import("../skills.ts");
+  const skills = Array.from({ length: 30 }, (_, i) => ({ name: `skill-${i}`, description: "Use quando precisar fazer uma tarefa muito específica com um texto de descrição bem comprido que gasta tokens à toa", body: "", dir: "" }));
+  const full = skillsIndex(skills);
+  const lean = skillsIndex(skills, { maxDesc: 70, maxItems: 20 });
+  assert.ok(lean.length < full.length / 2, "o índice enxuto é bem menor");
+  assert.equal(lean.split("\n").filter((l) => l.startsWith("- ")).length, 20);
+  assert.match(lean, /\+10 skills/);
+  assert.ok(!lean.includes("gasta tokens à toa"), "descrição cortada");
+  const { leanPromptFor } = await import("../agent.ts");
+  assert.equal(leanPromptFor({ id: "zenith-flux", kind: "openai" } as never), true);
+  assert.equal(leanPromptFor({ id: "local", kind: "native" } as never), true);
+  assert.equal(leanPromptFor({ id: "openai", kind: "openai" } as never), false);
+});
+
 test("arquivar conversa: o campo persiste, volta ao desarquivar e não mexe no resto", () => {
   const c = store.createConversation("para arquivar");
   assert.equal(store.getConversation(c.id)!.archived, false);

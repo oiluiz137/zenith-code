@@ -3,6 +3,7 @@ import type { Conversation, Mode as PermMode, Settings, StoredMessage, StreamEve
 import { api, streamChat, type AgentEdit, type Bootstrap, type Project } from "./api";
 import { ArtifactPreview, htmlBlocks } from "./components/ArtifactPreview";
 import { Composer, MODE_LABELS, type Attachment } from "./components/Composer";
+import { ModelIdle, type PhaseInfo } from "./components/ModelStatus";
 import { Icon, type IconName } from "./components/Icons";
 import { AssistantMessage, LiveAssistant, UserMessage, type LivePerm, type LiveTool } from "./components/Messages";
 import { Palette, type PaletteAction } from "./components/Palette";
@@ -22,8 +23,9 @@ interface Live {
   thinking: string;
   tools: LiveTool[];
   perms: LivePerm[];
+  phase: PhaseInfo | null;
 }
-const EMPTY_LIVE: Live = { text: "", thinking: "", tools: [], perms: [] };
+const EMPTY_LIVE: Live = { text: "", thinking: "", tools: [], perms: [], phase: null };
 
 const CHAT_SUGGESTIONS: { label: string; text: string; icon: IconName }[] = [
   { label: "Escrever", text: "Me ajude a escrever um e-mail curto e educado pedindo um prazo maior.", icon: "pencil" },
@@ -360,6 +362,8 @@ export default function App() {
   function applyEvent(e: StreamEvent) {
     setLive((prev) => {
       switch (e.type) {
+        case "phase":
+          return { ...prev, phase: { phase: e.phase, percent: e.percent, detail: e.detail, estimated: e.estimated, tool: e.tool } };
         case "delta":
           return { ...prev, text: prev.text + e.text };
         case "thinking":
@@ -742,6 +746,7 @@ export default function App() {
                     <Icon name="folder" size={15} /> {shortName(folderPath)} <span className="muted">· trocar pasta</span>
                   </button>
                 )}
+                <ModelIdle providerId={providerId} kind={settings.providers.find((x) => x.id === providerId)?.kind} streaming={streaming} />
                 <Composer big {...composerProps} editing={false} onCancelEdit={() => undefined} placeholder={sessionMode === "chat" ? "Como posso ajudar?" : "Descreva a tarefa. O agente trabalha na pasta escolhida."} />
                 <div className="chips-row">
                   {(sessionMode === "chat" ? CHAT_SUGGESTIONS : CODE_SUGGESTIONS).map((s) => (
@@ -774,7 +779,7 @@ export default function App() {
                         />
                       );
                     })}
-                    {streaming && <LiveAssistant text={live.text} thinking={live.thinking} tools={live.tools} perms={live.perms} onAnswer={answer} />}
+                    {streaming && <LiveAssistant text={live.text} thinking={live.thinking} tools={live.tools} perms={live.perms} phase={live.phase} onAnswer={answer} />}
                     <div ref={bottomRef} />
                   </div>
                 </div>
@@ -785,6 +790,7 @@ export default function App() {
                     <button className="btn sm" onClick={() => send("/compact")}>Compactar sessão</button>
                   </div>
                 )}
+                <ModelIdle providerId={providerId} kind={settings.providers.find((x) => x.id === providerId)?.kind} streaming={streaming} />
                 <Composer {...composerProps} editing={!!editingId} onCancelEdit={() => { setEditingId(null); setInput(""); }} />
               </>
             )

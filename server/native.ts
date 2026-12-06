@@ -103,6 +103,12 @@ export async function runtimeInfo(): Promise<RuntimeInfo> {
   return { gpu: llama.gpu, model: loaded ? path.basename(loaded.path) : null, loaded: !!loaded };
 }
 
+/** Quem quiser acompanhar a carga do modelo (fração de 0 a 1, medida pelo próprio motor). */
+let loadListener: ((fraction: number) => void) | null = null;
+export const setNativeLoadListener = (fn: ((fraction: number) => void) | null) => { loadListener = fn; };
+/** O modelo local ainda não está na memória? */
+export const nativeNeedsLoad = (modelFile: string) => !(loaded && loaded.path === path.join(MODELS_DIR, path.basename(modelFile)));
+
 async function ensureLoaded(modelFile: string): Promise<Loaded> {
   const full = path.join(MODELS_DIR, path.basename(modelFile));
   if (!fs.existsSync(full)) throw new Error(`Modelo não encontrado em models/: ${modelFile}`);
@@ -113,7 +119,7 @@ async function ensureLoaded(modelFile: string): Promise<Loaded> {
     loaded = null;
   }
   const llama = await getRuntime();
-  const model = await llama.loadModel({ modelPath: full });
+  const model = await llama.loadModel({ modelPath: full, onLoadProgress: (f) => loadListener?.(f) });
   // Contexto automático: o maior que cabe na memória livre, entre 4096 e min(contexto de treino, 32k).
   // Se falhar por falta de memória, cai para o tamanho mínimo.
   const max = Math.max(CONTEXT_SIZE, Math.min(model.trainContextSize || CONTEXT_SIZE, CONTEXT_CAP));

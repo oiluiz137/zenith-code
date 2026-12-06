@@ -12,16 +12,20 @@ import { deepResearch, sourcesMarkdown } from "./research.ts";
 
 import { TOOLS, executeTool, describeAction, permissionKey, resolveInside, type Risk } from "./tools.ts";
 import { requestPermission, type Decision } from "./permissions.ts";
-import { loadSkills, skillsIndex, type Skill } from "./skills.ts";
+import { loadSkills, skillsIndex, relevantSkills, leanShown, type Skill } from "./skills.ts";
+import { buildAutoContext } from "./autocontext.ts";
 import { runHooks } from "./hooks.ts";
 import { callMcpTool, ensureServers, mcpTools, mcpInstructions } from "./mcp.ts";
 import { contextBreakdown, type ContextParts, type ContextBreakdown } from "./workspace.ts";
 import { doctorReport } from "./doctor.ts";
 import { proactiveConfig, wantsWork, assessReply, verifyWrites, rejectionMessage, reviewMessage, PROACTIVE_SYSTEM, CONFIRMED_MARK, DIRECT_MARK } from "./proactive.ts";
-import { activeContextSize, countTokens, stripThinking } from "./native.ts";
+import { activeContextSize, countTokens, nativeNeedsLoad, setNativeLoadListener, stripThinking } from "./native.ts";
+import { ensureFlux, FLUX_PROVIDER_ID, promptProgress } from "./flux.ts";
 import { revealSecret } from "./secrets.ts";
 
 const MAX_STEPS = 15;
+/** Skills já carregadas em cada pedido em andamento (por turno). */
+const loadedSkills = new WeakMap<object, Set<string>>();
 const HISTORY_LIMIT = 80;
 
 const LOAD_SKILL_TOOL: ToolSpec = {
@@ -116,8 +120,8 @@ export function availableTools(flags: ToolFlags, agents: AgentDef[]): { builtin:
 export const contextLimitFor = (settings: Settings, provider?: ProviderConfig) => (provider?.kind === "native" ? activeContextSize() : Math.max(4096, settings.contextWindow || 128000));
 
 /** Tudo o que ocupa a janela de contexto desta conversa, separado por categoria (mesma montagem do turno). */
-export async function contextParts(conversationId: string, settings: Settings, mode: Mode, skills: Skill[], flags: ToolFlags, agents: AgentDef[], query: string): Promise<ContextParts> {
-  const sys = systemParts(settings, mode, skills, getConversation(conversationId)?.style);
+export async function contextParts(conversationId: string, settings: Settings, mode: Mode, skills: Skill[], flags: ToolFlags, agents: AgentDef[], query: string, lean = false): Promise<ContextParts> {
+  const sys = systemParts(settings, mode, skills, getConversation(conversationId)?.style, lean);
   const compact = getKv<{ count: number; summary: string } | null>(`compact:${conversationId}`, null);
   const history = toChat(listMessages(conversationId)).slice(compact ? compact.count : 0).slice(-HISTORY_LIMIT);
   const { builtin, mcp } = availableTools(flags, agents);
@@ -146,7 +150,7 @@ export async function contextReport(conversationId: string, opts: { providerId?:
   // Não conecta servidores MCP aqui (isso inicia processos): conta só os que já estão conectados por um turno anterior.
   const rows = conversationId ? listMessages(conversationId) : [];
   const lastUser = [...rows].reverse().find((m) => m.role === "user")?.content ?? "";
-  const parts = await contextParts(conversationId, settings, opts.mode ?? settings.mode, skills, { ...ALL_FLAGS, ...(opts.toolFlags ?? {}) }, loadAgents(settings.workspace), lastUser);
+  const parts = await contextParts(conversationId, settings, opts.mode ?? settings.mode, skills, { ...ALL_FLAGS, ...(opts.toolFlags ?? {}) }, loadAgents(settings.workspace), lastUser, leanPromptFor(provider));
   const useExact = provider?.kind === "native";
   const report = contextBreakdown(parts, useExact ? countTokens : undefined, contextLimitFor(settings, provider));
   return { ...report, provider: provider?.name ?? "", autoCompact: settings.autoCompact !== false };
@@ -275,7 +279,7 @@ export async function runTurn(p: TurnParams): Promise<void> {
     const flags = { ...ALL_FLAGS, ...(p.toolFlags ?? {}) };
     // Compactação automática: se o contexto entrou na reserva do fim da janela, resume o começo da conversa antes de responder.
     if (settings.autoCompact !== false) {
-      const before = contextBreakdown(await contextParts(p.conversationId, settings, mode, skills, flags, agents, p.text), provider.kind === "native" ? countTokens : undefined, contextLimitFor(settings, provider));
+      const before = contextBreakdown(await contextParts(p.conversationId, settings, mode, skills, flags, agents, p.text, leanPromptFor(provider)), provider.kind === "native" ? countTokens : undefined, contextLimitFor(settings, provider));
       if (before.used >= before.compactAt) {
         p.emit({ type: "status", text: "Contexto quase cheio: compactando a conversa" });
         const note = await compactConversation(p.conversationId, provider, model, p.signal, () => undefined);
@@ -284,8 +288,8 @@ export async function runTurn(p: TurnParams): Promise<void> {
     }
     const compact = getKv<{ count: number; summary: string } | null>(`compact:${p.conversationId}`, null);
     const all = toChat(listMessages(p.conversationId));
-    const history = all.slice(compact ? compact.count : 0).slice(-HISTORY_LIMIT);
-    const system = systemPrompt(settings, mode, skills, getConversation(p.conversationId)?.style);
+    const history = all.slice(compact ? compact.count : 0).slice(-HISTORY_LIMIT).map((m) => (leanPromptFor(provider) && m.role === "tool" ? { ...m, content: capOutput(m.content) } : m));
+    const system = systemPrompt(settings, mode, skills, getConversation(p.conversationId)?.style, leanPromptFor(provider));
     const messages: ChatMessage[] = [{ role: "system", content: system }, ...history];
     if (compact) messages.splice(1, 0, { role: "system", content: `Resumo da conversa anterior:\n${compact.summary}` });
     if (effectiveText !== p.text) messages[messages.length - 1] = { role: "user", content: effectiveText };
@@ -294,9 +298,24 @@ export async function runTurn(p: TurnParams): Promise<void> {
     if (skillContext) messages.push({ role: "system", content: `Skill acionada pelo usuário:\n${skillContext}` });
     const mentions = await expandMentions(p.text, settings.workspace);
     if (mentions.context) messages.push({ role: "system", content: mentions.context });
+    // Modelos locais pequenos inventam arquivos em vez de chamar ferramentas: o app mostra a pasta e lê os arquivos citados antes do turno.
+    if (leanPromptFor(provider) && !mentions.context) {
+      const auto = buildAutoContext(effectiveText, settings.workspace);
+      if (auto.text) {
+        messages.push({ role: "system", content: auto.text });
+        if (auto.files.length) p.emit({ type: "status", text: `Li automaticamente: ${auto.files.join(", ")}` });
+      }
+    }
+    // O índice enxuto de skills mostra só as primeiras; as mais relevantes ao pedido entram aqui (depois do histórico, para não invalidar o cache do prompt).
+    if (leanPromptFor(provider) && flags.skills) {
+      const extra = relevantSkills(skills, effectiveText, leanShown(skills, LEAN_SKILLS.maxItems));
+      if (extra.length) messages.push({ role: "system", content: `Skills que combinam com este pedido (use load_skill com o nome):\n${extra.map((s) => `- ${s.name}: ${s.description.slice(0, LEAN_SKILLS.maxDesc)}`).join("\n")}` });
+    }
     for (const s of mentions.skipped) p.emit({ type: "delta", text: `> Não li @${s.path}: ${s.reason}.\n\n` });
     const avail = availableTools(flags, agents);
-    const tools: ToolSpec[] = [...avail.builtin, ...avail.mcp];
+    const lean = leanPromptFor(provider);
+    // Modelo local pequeno se perde com ferramentas demais (web, planilhas, subagentes): só entram as que o pedido sugere.
+    const tools: ToolSpec[] = lean ? leanToolSet([...avail.builtin, ...avail.mcp], effectiveText) : [...avail.builtin, ...avail.mcp];
     // Instruções que os servidores MCP pedem para o modelo seguir.
     const mcpNotes = flags.mcp ? mcpInstructions() : "";
     if (mcpNotes) messages.splice(1, 0, { role: "system", content: `Instruções dos servidores MCP:\n${mcpNotes}` });
@@ -308,6 +327,9 @@ export async function runTurn(p: TurnParams): Promise<void> {
     let proRounds = 0;
     let proReviews = 0;
     let toolsUsed = 0;
+    let commandsRun = 0;
+    let lastCommandFailed = false;
+    let shrunk = false;
     const written = new Set<string>();
     const maxSteps = MAX_STEPS + (proActive ? pro.rounds * 4 : 0);
 
@@ -315,20 +337,74 @@ export async function runTurn(p: TurnParams): Promise<void> {
     p.delegate = (task, agent) => runSubagent(task, agents.find((a) => a.name === agent), mode, provider, model, settings, skills, flags, p);
     for (let step = 0; step < maxSteps; step++) {
       if (p.signal.aborted) break;
-      const result = await streamChat({
-        provider,
-        model,
-        messages,
-        tools,
-        signal: p.signal,
-        onDelta: (text) => p.emit({ type: "delta", text }),
-        onThinking: (text) => p.emit({ type: "thinking", text }),
-        thinking: useThinking,
-        temperature: settings.temperature,
-        topP: settings.topP,
-        // O raciocínio gasta tokens antes da resposta: dá mais espaço quando está ligado.
-        maxTokens: useThinking ? Math.max(settings.maxTokens, 4096) : settings.maxTokens,
-      });
+      // Modelo fora da memória: carrega agora e mostra a % (Flux: sobe o motor na primeira mensagem; modelo local: progresso do próprio motor).
+      if (provider.id === FLUX_PROVIDER_ID) {
+        const r = await ensureFlux((s) => { if (s.status === "loading") p.emit({ type: "phase", phase: "loading", percent: s.percent, detail: s.stage, estimated: true }); });
+        provider.baseUrl = `http://127.0.0.1:${r.port}/v1`;
+      }
+      const nativeLoading = provider.kind === "native" && nativeNeedsLoad(model);
+      if (nativeLoading) {
+        p.emit({ type: "phase", phase: "loading", percent: 0, detail: "lendo o modelo" });
+        setNativeLoadListener((f) => p.emit(f >= 1 ? { type: "phase", phase: "reading" } : { type: "phase", phase: "loading", percent: Math.round(f * 100), detail: "lendo o modelo" }));
+      } else {
+        p.emit({ type: "phase", phase: "reading" });
+      }
+      let seenThinking = false;
+      let seenText = false;
+      let result;
+      // Flux: enquanto lê o prompt, mostra quanto já foi lido (o servidor informa; para quando o primeiro token chega).
+      let readTimer: ReturnType<typeof setInterval> | null = null;
+      const stopReadTimer = () => { if (readTimer) { clearInterval(readTimer); readTimer = null; } };
+      if (provider.id === FLUX_PROVIDER_ID) {
+        let last = -1;
+        readTimer = setInterval(() => {
+          void promptProgress().then((pr) => {
+            if (!pr || !readTimer) return;
+            const pct = Math.floor((pr.done / pr.total) * 100);
+            if (pct !== last) { last = pct; p.emit({ type: "phase", phase: "reading", percent: pct, detail: `${pr.done} de ${pr.total} tokens` }); }
+          });
+        }, 700);
+      }
+      let overflow = false;
+      try {
+        result = await streamChat({
+          provider,
+          model,
+          messages,
+          tools,
+          signal: p.signal,
+          onDelta: (text) => {
+            stopReadTimer();
+            if (!seenText) { seenText = true; p.emit({ type: "phase", phase: "writing" }); }
+            p.emit({ type: "delta", text });
+          },
+          onThinking: (text) => {
+            stopReadTimer();
+            if (!seenThinking && !seenText) { seenThinking = true; p.emit({ type: "phase", phase: "thinking" }); }
+            p.emit({ type: "thinking", text });
+          },
+          thinking: useThinking,
+          temperature: settings.temperature,
+          topP: settings.topP,
+          // O raciocínio gasta tokens antes da resposta: dá mais espaço quando está ligado.
+          maxTokens: useThinking ? Math.max(settings.maxTokens, 4096) : settings.maxTokens,
+        });
+      } catch (err) {
+        // Janela de contexto cheia no meio do trabalho (comum em modelo local com 8k): encurta resultados antigos de ferramenta e tenta de novo, uma vez.
+        if (isContextOverflow(err) && !shrunk) overflow = true;
+        else throw err;
+      } finally {
+        stopReadTimer();
+        setNativeLoadListener(null);
+      }
+      if (overflow) {
+        shrunk = true;
+        shrinkToolMessages(messages);
+        p.emit({ type: "status", text: "Contexto cheio: encurtei resultados antigos de ferramentas e tentei de novo" });
+        step--;
+        continue;
+      }
+      if (!result) break;
 
       const stored = appendMessage(p.conversationId, {
         role: "assistant",
@@ -342,7 +418,7 @@ export async function runTurn(p: TurnParams): Promise<void> {
       if (result.toolCalls.length === 0) {
         // Sem ferramenta o loop normalmente para. No modo proativo, antes de parar a resposta é julgada.
         if (!proActive || p.signal.aborted) break;
-        const verdict = assessReply({ request: effectiveText, reply: result.content, toolsUsed });
+        const verdict = assessReply({ request: effectiveText, reply: result.content, toolsUsed, commandsRun, lastCommandFailed });
         const problem = verdict.ok ? verifyWrites(settings.workspace, written) : verdict.reason ?? null;
         const clean = result.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
         // [DIRETO]: o próprio modelo avisou que o pedido não exigia trabalho; o ciclo não interfere.
@@ -370,6 +446,7 @@ export async function runTurn(p: TurnParams): Promise<void> {
         break;
       }
       toolsUsed += result.toolCalls.length;
+      commandsRun += result.toolCalls.filter((c) => c.name === "run_command").length;
 
       // Vários delegate_task no mesmo turno rodam em paralelo (equipe de subagentes); o resto segue em ordem.
       const parallel = new Map<string, Promise<{ ok: boolean; output: string }>>();
@@ -384,11 +461,13 @@ export async function runTurn(p: TurnParams): Promise<void> {
         if (p.signal.aborted) break;
         const early = parallel.get(call.id);
         if (!early) p.emit({ type: "tool_start", id: call.id, name: call.name, args: call.args });
+        p.emit({ type: "phase", phase: "tool", tool: call.name });
         const out = await (early ?? handleToolCall(call.name, call.args, call.id, mode, settings, skills, p));
         p.emit({ type: "tool_result", id: call.id, name: call.name, ok: out.ok, output: out.output });
+        if (call.name === "run_command") lastCommandFailed = !out.ok;
         if (out.ok && (call.name === "write_file" || call.name === "edit_file") && typeof call.args.path === "string") written.add(call.args.path);
         appendMessage(p.conversationId, { role: "tool", content: out.output, toolCallId: call.id, toolName: call.name });
-        messages.push({ role: "tool", content: out.output, toolCallId: call.id, toolName: call.name });
+        messages.push({ role: "tool", content: lean ? capOutput(out.output) : out.output, toolCallId: call.id, toolName: call.name });
       }
     }
     await runHooks("Stop", "", {}, settings.workspace);
@@ -504,7 +583,13 @@ async function handleToolCall(
   }
   if (name === "load_skill") {
     const skill = skills.find((s) => s.name === String(args.name ?? ""));
-    return skill ? { ok: true, output: skill.body } : { ok: false, output: "Skill não encontrada." };
+    if (!skill) return { ok: false, output: "Skill não encontrada." };
+    // A mesma skill duas vezes no mesmo pedido só gasta contexto: o modelo pequeno repete a chamada sem lembrar do resultado.
+    const seen = loadedSkills.get(p) ?? new Set<string>();
+    loadedSkills.set(p, seen);
+    if (seen.has(skill.name)) return { ok: true, output: `A skill ${skill.name} já foi carregada acima neste pedido. Siga as instruções dela e use as outras ferramentas.` };
+    seen.add(skill.name);
+    return { ok: true, output: skill.body };
   }
   const f = flagFor(name);
   if (f && p.toolFlags && !p.toolFlags[f]) return { ok: false, output: "Ferramenta desligada nesta conversa (ver o seletor de ferramentas)." };
@@ -652,13 +737,42 @@ export function jailbreakText(): string {
   }
 }
 
-export function systemPrompt(settings: Settings, mode: Mode, skills: Skill[], style?: string | null): string {
-  const p = systemParts(settings, mode, skills, style);
+/** Modelos locais (GGUF no app e Zenith Flux) leem o prompt devagar em CPU: o prompt de sistema usa um índice de skills enxuto. */
+/** Ferramentas que um modelo local pequeno recebe: o núcleo de arquivos e comando, mais web, planilha, subagente e memória só se o pedido sugerir. */
+export function leanToolSet<T extends { name: string }>(tools: T[], request: string): T[] {
+  const t = request.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+  const wanted: Record<string, RegExp> = {
+    web_search: /\b(web|internet|pesquis|busque|buscar|google|noticia|online|site|http|url|link)\b/,
+    web_fetch: /\b(web|internet|site|http|https|url|link|pagina)\b|www\./,
+    analyze_csv: /\b(csv|tsv|planilha|tabela|dados)\b/,
+    delegate_task: /\b(delegu|subagente|agente|em paralelo)\w*/,
+    remember: /\b(lembr|memoriz|anote|guarde)\w*/,
+  };
+  return tools.filter((x) => !wanted[x.name] || wanted[x.name].test(t));
+}
+
+const MAX_LEAN_OUTPUT = 4000;
+/** Resultado de ferramenta longo demais para uma janela de 8k: mantém o começo e avisa do corte. */
+export const capOutput = (text: string, max = MAX_LEAN_OUTPUT) => (text.length <= max ? text : `${text.slice(0, max)}\n[… cortado: ${text.length - max} caracteres a mais; peça um trecho menor se precisar]`);
+
+export const isContextOverflow = (err: unknown) => /exceed_context_size|exceeds the available context|context (length|size|window)/i.test((err as Error)?.message ?? "");
+
+/** Encurta os resultados de ferramenta antigos (todos menos os dois últimos) para liberar a janela de contexto. */
+export function shrinkToolMessages(messages: ChatMessage[]): void {
+  const idx = messages.map((m, i) => (m.role === "tool" ? i : -1)).filter((i) => i >= 0);
+  for (const i of idx.slice(0, -2)) messages[i] = { ...messages[i], content: capOutput(messages[i].content, 300) };
+}
+
+export const leanPromptFor =(provider?: ProviderConfig) => provider?.kind === "native" || provider?.id === FLUX_PROVIDER_ID;
+const LEAN_SKILLS = { maxDesc: 70, maxItems: 20 };
+
+export function systemPrompt(settings: Settings, mode: Mode, skills: Skill[], style?: string | null, lean = false): string {
+  const p = systemParts(settings, mode, skills, style, lean);
   return [p.instructions, p.memory, p.skills].filter(Boolean).join("\n");
 }
 
 /** O prompt de sistema em três partes (instruções, memória, skills), para medir cada uma no contexto. */
-export function systemParts(settings: Settings, mode: Mode, skills: Skill[], style?: string | null): { instructions: string; memory: string; skills: string } {
+export function systemParts(settings: Settings, mode: Mode, skills: Skill[], style?: string | null, lean = false): { instructions: string; memory: string; skills: string } {
   const modeText: Record<Mode, string> = {
     ask: "Modo perguntar: leituras são livres; escrita, comandos e acesso à web pedem aprovação.",
     accept_edits: "Modo aceitar edições: escrita de arquivos é automática; comandos e web pedem aprovação.",
@@ -683,6 +797,6 @@ export function systemParts(settings: Settings, mode: Mode, skills: Skill[], sty
     modeText[mode],
   ].join("\n");
   const memory = memoryText(settings.workspace) ? ["Memória do usuário (fatos e preferências que ele pediu para lembrar):", memoryText(settings.workspace)].join("\n") : "";
-  const skillText = ["Skills instaladas (use load_skill para ler as instruções completas):", skillsIndex(skills)].join("\n");
+  const skillText = ["Skills instaladas (use load_skill para ler as instruções completas):", skillsIndex(skills, lean ? LEAN_SKILLS : undefined)].join("\n");
   return { instructions, memory, skills: skillText };
 }

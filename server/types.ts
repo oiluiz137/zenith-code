@@ -93,8 +93,12 @@ export interface StoredMessage {
   createdAt: number;
 }
 
+/** O que o modelo está fazendo agora: carregando na memória, lendo o prompt, pensando, escrevendo ou executando uma ferramenta. */
+export type ModelPhase = "loading" | "reading" | "thinking" | "writing" | "tool";
+
 /** Eventos enviados ao navegador por SSE durante um turno do agente. */
 export type StreamEvent =
+  | { type: "phase"; phase: ModelPhase; /** só em "loading": % da carga */ percent?: number; /** a % é estimativa (Flux); no modelo local ela vem do próprio motor */ estimated?: boolean; /** etapa em texto, ex.: "lendo o modelo do disco" */ detail?: string; /** só em "tool": nome da ferramenta */ tool?: string }
   | { type: "delta"; text: string }
   | { type: "thinking"; text: string }
   | { type: "tool_start"; id: string; name: string; args: Record<string, unknown> }

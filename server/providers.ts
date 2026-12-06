@@ -4,6 +4,7 @@
 // - anthropic: API de mensagens da Anthropic.
 import type { ChatMessage, ProviderConfig, ToolCall, ToolSpec } from "./types.ts";
 import { generate, listLocalModels } from "./native.ts";
+import { FLUX_PROVIDER_ID, fluxModelNames } from "./flux.ts";
 
 export interface StreamOptions {
   provider: ProviderConfig;
@@ -39,6 +40,8 @@ export async function streamChat(opts: StreamOptions): Promise<StreamResult> {
 
 export async function listModels(provider: ProviderConfig): Promise<string[]> {
   if (provider.kind === "native") return listLocalModels();
+  // O Zenith Flux só sobe na primeira mensagem: a lista vem dos arquivos, não do servidor (que pode estar desligado).
+  if (provider.id === FLUX_PROVIDER_ID) return fluxModelNames();
   try {
     return await fetchModels(provider);
   } catch (err) {
@@ -157,12 +160,20 @@ function toOpenAI(messages: ChatMessage[]) {
   });
 }
 
+/** Parâmetros extras de amostragem só para o Zenith Flux (llama.cpp): limite de saída, min_p e penalidade de repetição. */
+export function localSampling(providerId: string, maxTokens?: number): Record<string, number> {
+  if (providerId !== FLUX_PROVIDER_ID) return {};
+  return { ...(maxTokens && maxTokens > 0 ? { max_tokens: maxTokens } : {}), min_p: 0.05, repeat_penalty: 1.05 };
+}
+
 async function streamOpenAI(o: StreamOptions): Promise<StreamResult> {
   const base = o.provider.baseUrl.replace(/\/+$/, "");
   const body: Record<string, unknown> = { model: o.model, messages: toOpenAI(o.messages), stream: true, temperature: o.temperature, top_p: o.topP };
   if (o.tools.length) {
     body.tools = o.tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
   }
+  // Motor local (llama-server): sem limite de saída e sem penalidade, modelos pequenos entram em laço de repetição.
+  Object.assign(body, localSampling(o.provider.id, o.maxTokens));
   const res = await fetchRetry(`${base}/chat/completions`, {
     method: "POST",
     headers: { "content-type": "application/json", ...authHeaders(o.provider) },

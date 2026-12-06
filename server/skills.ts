@@ -40,12 +40,51 @@ export function parseSkill(text: string, dir: string): Skill | null {
   return { name: meta.name, description: meta.description, body: match[2].trim(), dir };
 }
 
-export function skillsIndex(skills: Skill[]): string {
+/** Índice das skills para o prompt. `lean` (modelos locais, que leem o prompt devagar): descrições curtas e no máximo `maxItems` skills; o resto se acessa pelo nome em load_skill. */
+export function skillsIndex(skills: Skill[], lean?: { maxDesc: number; maxItems: number }): string {
   if (!skills.length) return "Nenhuma skill instalada.";
-  return skills.map((s) => `- ${s.name}: ${s.description}`).join("\n");
+  if (!lean) return skills.map((s) => `- ${s.name}: ${s.description}`).join("\n");
+  const cut = (t: string) => (t.length <= lean.maxDesc ? t : `${t.slice(0, lean.maxDesc).replace(/\s+\S*$/, "")}…`);
+  const shown = skills.slice(0, lean.maxItems).map((s) => `- ${s.name}: ${cut(s.description)}`);
+  const hidden = skills.length - shown.length;
+  return [...shown, ...(hidden > 0 ? [`(+${hidden} skills: use load_skill com o nome, ou /skills para listar)`] : [])].join("\n");
 }
 
-const NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const plain = (s: string) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+const STOP = new Set(["para", "como", "com", "uma", "que", "the", "and", "use", "usar", "this", "when", "from", "pelo", "pela", "meu", "minha"]);
+// Plural simples ("testes" ~ "teste", "falhas" ~ "falha") para casar palavras do pedido com a descrição.
+const stem = (w: string) => (w.length > 4 ? w.replace(/(es|s)$/, "") : w);
+const words = (s: string) => plain(s).split(/[^a-z0-9]+/).filter((w) => w.length > 3 && !STOP.has(w)).map(stem);
+
+/** Relevância (0 = nenhuma) de uma skill para o pedido: nome citado vale muito; palavras em comum com nome e descrição somam. */
+export function skillScore(skill: Skill, query: string): number {
+  const q = plain(query);
+  let score = q.includes(plain(skill.name)) ? 20 : 0;
+  const nameWords = new Set(words(skill.name));
+  const descWords = new Set(words(skill.description));
+  for (const w of new Set(words(query))) {
+    if (nameWords.has(w)) score += 3;
+    else if (descWords.has(w)) score += 1;
+  }
+  return score;
+}
+
+/** As skills mais relevantes ao pedido que ainda não estão no índice do prompt (o índice enxuto corta o resto). */
+export function relevantSkills(skills: Skill[], query: string, exclude: Iterable<string> = [], max = 3): Skill[] {
+  const skip = new Set(exclude);
+  return skills
+    .filter((s) => !skip.has(s.name))
+    .map((s) => ({ s, score: skillScore(s, query) }))
+    .filter((x) => x.score >= 2)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, max)
+    .map((x) => x.s);
+}
+
+/** Nomes das skills que o índice enxuto mostra (as `maxItems` primeiras). */
+export const leanShown = (skills: Skill[], maxItems: number) => skills.slice(0, maxItems).map((s) => s.name);
+
+const NAME_RE =/^[a-z0-9][a-z0-9-]{0,62}$/;
 
 export function validSkillName(name: string): boolean {
   return NAME_RE.test(name);

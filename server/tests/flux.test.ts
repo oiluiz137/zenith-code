@@ -48,7 +48,11 @@ function gguf(arch: string, extra: [string, number][]): Buffer {
 test("readGgufInfo reconhece MoE e modelo denso; recusa arquivo que não é GGUF", () => {
   const moe = path.join(home, "moe.gguf");
   fs.writeFileSync(moe, gguf("qwen3moe", [["expert_count", 128], ["expert_used_count", 8], ["context_length", 40960]]));
-  assert.deepEqual({ ...flux.readGgufInfo(moe), fileBytes: 0 }, { arch: "qwen3moe", experts: 128, expertsUsed: 8, contextLength: 40960, fileBytes: 0 });
+  assert.deepEqual({ ...flux.readGgufInfo(moe), fileBytes: 0 }, { arch: "qwen3moe", experts: 128, expertsUsed: 8, contextLength: 40960, fileBytes: 0, kvBytesPerToken: 0 });
+  // Com camadas, cabeças de KV e dimensão da cabeça no cabeçalho, o cache por token sai exato: 2 (K e V) * 36 * 8 * 128 * 2 bytes.
+  const cheio = path.join(home, "cheio.gguf");
+  fs.writeFileSync(cheio, gguf("qwen3", [["block_count", 36], ["attention.head_count", 32], ["attention.head_count_kv", 8], ["attention.key_length", 128]]));
+  assert.equal(flux.readGgufInfo(cheio)?.kvBytesPerToken, 2 * 36 * 8 * 128 * 2);
   const dense = path.join(home, "denso.gguf");
   fs.writeFileSync(dense, gguf("qwen3", [["context_length", 32768]]));
   assert.equal(flux.readGgufInfo(dense)?.experts, 0);
@@ -64,11 +68,12 @@ test("buildArgs: CPU não usa GPU; Vulkan manda os especialistas MoE para a RAM;
   assert.deepEqual(a.slice(a.indexOf("-ngl"), a.indexOf("-ngl") + 2), ["-ngl", "0"]);
   assert.ok(a.includes("--host") && a[a.indexOf("--host") + 1] === "127.0.0.1", "só escuta neste computador");
   assert.ok(!a.includes("--cpu-moe") && !a.includes("-ctk"));
+  assert.deepEqual(a.slice(a.indexOf("-fa"), a.indexOf("-fa") + 2), ["-fa", "on"], "CPU usa flash attention (medido mais rápido)");
   const q = flux.buildArgs(eco, c);
   assert.deepEqual(q.slice(q.indexOf("-fa"), q.indexOf("-fa") + 6), ["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"]);
   const v = flux.buildArgs(vk, c);
   assert.deepEqual(v.slice(v.indexOf("-ngl"), v.indexOf("-ngl") + 2), ["-ngl", "99"]);
-  assert.ok(!v.includes("--cpu-moe"));
+  assert.ok(!v.includes("--cpu-moe") && !v.includes("-fa"), "iGPU não liga flash attention sem medida");
   assert.ok(flux.buildArgs(vk, { ...c, moe: true }).includes("--cpu-moe"));
 });
 
@@ -114,6 +119,31 @@ test("launch espera o /health do servidor e avisa com as últimas linhas se o pr
   const bad = path.join(home, "morre.mjs");
   fs.writeFileSync(bad, `console.error("modelo corrompido"); process.exit(3);`);
   await assert.rejects(flux.launch({ bin: process.execPath, preArgs: [bad], args: [], port: free, readyTimeoutMs: 15000 }), /código 3[\s\S]*modelo corrompido/);
+});
+
+test("etapa e % da carga: estimativa pelo tempo previsto, trava em 95% e nunca passa de 100", () => {
+  assert.equal(flux.loadStage(["srv load_model: loading model 'x.gguf'"]), "lendo o modelo do disco");
+  assert.equal(flux.loadStage(["srv load_model: initializing, n_slots = 4"]), "preparando o contexto");
+  assert.equal(flux.loadStage(["srv server_on_li: listening on http://127.0.0.1:8091"]), "iniciando o servidor");
+  const lendo = "lendo o modelo do disco";
+  assert.equal(flux.estimatePercent(0, 50, lendo), 0);
+  assert.equal(flux.estimatePercent(25_000, 50, lendo), 45);
+  assert.equal(flux.estimatePercent(50_000, 50, lendo), 90);
+  const tarde = flux.estimatePercent(500_000, 50, lendo);
+  assert.ok(tarde > flux.estimatePercent(100_000, 50, lendo) && tarde < 100, "se demora mais que o previsto, continua subindo devagar e não chega a 100%");
+  assert.ok(flux.estimatePercent(1000, 50, "preparando o contexto") >= 90, "depois de ler o arquivo já passou de 90%");
+});
+
+test("chave do Flux: ligar exige modelo existente e motor instalado; sem a chave ligada o motor não sobe", async () => {
+  assert.throws(() => flux.setFluxEnabled(true, ""), /Escolha um modelo/);
+  assert.throws(() => flux.setFluxEnabled(true, "nao-existe.gguf"), /não encontrado/);
+  fs.mkdirSync(path.join(home, "models"), { recursive: true });
+  fs.writeFileSync(path.join(home, "models", "c.gguf"), Buffer.concat([Buffer.from("GGUF"), Buffer.alloc(60)]));
+  if (flux.downloadSupported()) assert.throws(() => flux.setFluxEnabled(true, "c.gguf"), /não está instalado/, "sem o build instalado a chave não liga");
+  assert.equal(flux.fluxPrefs().enabled, false);
+  assert.equal(flux.fluxState().engine, "off");
+  await assert.rejects(flux.ensureFlux(), /desligado/);
+  assert.deepEqual(flux.setFluxEnabled(false, "c.gguf"), { enabled: false, model: "c.gguf", profile: "equilibrado" });
 });
 
 test("fluxStatus lista os modelos de models/ com tamanho e se são MoE", () => {

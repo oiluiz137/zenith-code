@@ -9,18 +9,38 @@ import net from "node:net";
 import crypto from "node:crypto";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { DATA_DIR, EXTRA_MODEL_DIRS, MODELS_DIR } from "./paths.ts";
+import { getKv, getSettings, saveSettings, setKv } from "./store.ts";
+import { applySwap, cachedMemory, memoryConfig, planMemory, probeMemory, restoreAutoSwap, setMemoryConfig, type MemoryPlan } from "./memory.ts";
+import type { ProviderConfig, Settings } from "./types.ts";
 
-/** Todas as pastas onde o Flux procura .gguf: a de modelos e as extras. Em nomes repetidos vale a primeira. */
+const MODEL_DIRS_KEY = "flux:modelDirs";
+
+/** Pastas extras de modelos escolhidas pelo usuário (ex.: um SSD), mais as da variável ZENITH_MODELS_EXTRA. */
+export function fluxModelDirs(): string[] {
+  return [...new Set([...getKv<string[]>(MODEL_DIRS_KEY, []), ...EXTRA_MODEL_DIRS])];
+}
+
+/** Grava as pastas extras. Recusa as que não existem; devolve a lista salva. */
+export function setFluxModelDirs(dirs: unknown): string[] {
+  if (!Array.isArray(dirs)) throw new Error("Envie a lista de pastas.");
+  const clean = [...new Set(dirs.map((d) => String(d).trim()).filter(Boolean))];
+  for (const d of clean) {
+    if (!path.isAbsolute(d)) throw new Error(`Use o caminho completo da pasta: ${d}`);
+    if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) throw new Error(`A pasta não existe: ${d}`);
+  }
+  setKv(MODEL_DIRS_KEY, clean);
+  return clean;
+}
+
+/** Todas as pastas onde o Flux procura .gguf. As extras vêm antes da pasta padrão: em nomes repetidos vale a primeira (a cópia no SSD vence a do HD). */
 function modelFiles(): Map<string, string> {
   const found = new Map<string, string>();
-  for (const dir of [MODELS_DIR, ...EXTRA_MODEL_DIRS]) {
+  for (const dir of [...fluxModelDirs(), MODELS_DIR]) {
     if (!fs.existsSync(dir)) continue;
     for (const f of fs.readdirSync(dir)) if (f.toLowerCase().endsWith(".gguf") && !found.has(f)) found.set(f, path.join(dir, f));
   }
   return found;
 }
-import { getKv, setKv } from "./store.ts";
-import type { ProviderConfig, Settings } from "./types.ts";
 
 export const LLAMA_TAG = "b13033";
 export const FLUX_PROVIDER_ID = "zenith-flux";
@@ -41,7 +61,7 @@ export const toolPath = (kind: BuildKind, tool: "llama-server" | "llama-bench") 
 export const isInstalled = (kind: BuildKind) => fs.existsSync(toolPath(kind, "llama-server"));
 
 // ---- Leitura mínima do cabeçalho GGUF (para saber se o modelo é MoE e qual o contexto de treino) ----
-export interface GgufInfo { arch: string; experts: number; expertsUsed: number; contextLength: number; fileBytes: number }
+export interface GgufInfo { arch: string; experts: number; expertsUsed: number; contextLength: number; fileBytes: number; /** bytes de cache de contexto por token em f16, ou 0 se o cabeçalho não permite calcular (ex.: camadas híbridas) */ kvBytesPerToken: number }
 const SCALAR: Record<number, number> = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 
 export function readGgufInfo(file: string): GgufInfo | null {
@@ -87,7 +107,13 @@ export function readGgufInfo(file: string): GgufInfo | null {
     }
     const arch = String(kv["general.architecture"] ?? "");
     const num = (k: string) => Number(kv[`${arch}.${k}`] ?? 0) || 0;
-    return { arch, experts: num("expert_count"), expertsUsed: num("expert_used_count"), contextLength: num("context_length"), fileBytes };
+    const layers = num("block_count");
+    const heads = num("attention.head_count");
+    const kvHeads = num("attention.head_count_kv") || heads;
+    const headDim = num("attention.key_length") || (heads ? Math.floor(num("embedding_length") / heads) : 0);
+    // K e V, 2 bytes cada em f16. Se algum valor vem como lista (camadas diferentes), o parser não lê e cai na estimativa.
+    const kvBytesPerToken = layers && kvHeads && headDim ? 2 * layers * kvHeads * headDim * 2 : 0;
+    return { arch, experts: num("expert_count"), expertsUsed: num("expert_used_count"), contextLength: num("context_length"), fileBytes, kvBytesPerToken };
   } catch {
     return null;
   } finally {
@@ -104,14 +130,20 @@ export const PROFILES: FluxProfile[] = [
   { id: "prompt-rapido", label: "Prompt rápido (gráficos integrados, Vulkan)", backend: "vulkan", ctx: 8192, kv: "f16", note: "Lê o prompt mais rápido, mas gera mais devagar (medido: ~metade). Bom para prompts longos e respostas curtas." },
 ];
 
-export interface LaunchContext { model: string; port: number; threads: number; moe: boolean; alias: string }
+/** Memória unificada: o modelo é lido do arquivo sob demanda (mmap, sem travar na RAM) e, havendo placa dedicada, o `--fit` do llama.cpp reparte as camadas. */
+export interface UnifiedOpts { /** modelo passa da RAM útil: pula o aquecimento, que leria o arquivo inteiro antes de responder */ paging: boolean; /** há placa dedicada: deixa o --fit escolher as camadas na VRAM em vez de forçar -ngl */ discreteGpu: boolean }
+export interface LaunchContext { model: string; port: number; threads: number; moe: boolean; alias: string; unified?: UnifiedOpts }
 
 /** Argumentos do llama-server para um perfil. Função pura (testável); cada flag foi conferida no `--help` do b13033. */
 export function buildArgs(profile: FluxProfile, c: LaunchContext): string[] {
   const a = ["-m", c.model, "--host", "127.0.0.1", "--port", String(c.port), "-c", String(profile.ctx), "-t", String(c.threads), "-np", "1", "--no-webui", "--jinja", "-a", c.alias];
   if (profile.backend === "cpu") a.push("-ngl", "0");
+  else if (c.unified?.discreteGpu) a.push(...(c.moe ? ["--cpu-moe"] : [])); // sem -ngl: o --fit (padrão ligado) decide quantas camadas cabem na VRAM
   else a.push("-ngl", "99", ...(c.moe ? ["--cpu-moe"] : [])); // MoE: especialistas ficam na RAM; a iGPU divide a mesma RAM, então não há ganho em copiá-los
-  if (profile.kv !== "f16") a.push("-fa", "on", "-ctk", profile.kv, "-ctv", profile.kv);
+  // Flash attention na CPU: medido neste computador (LFM2-8B-A1B, 8 threads) leitura de prompt 90 contra 71 tok/s e geração 32,6 contra 28 tok/s, e com menos variação. Na iGPU não foi medido, então fica como estava.
+  if (profile.backend === "cpu" || profile.kv !== "f16") a.push("-fa", "on");
+  if (profile.kv !== "f16") a.push("-ctk", profile.kv, "-ctv", profile.kv);
+  if (c.unified) a.push("-lm", "mmap", ...(c.unified.paging ? ["--no-warmup"] : []));
   return a;
 }
 
@@ -182,7 +214,8 @@ function freePort(start: number): Promise<number> {
 }
 
 /** Sobe um processo e espera o /health responder. Exportada para os testes (que usam um servidor de mentira). */
-export async function launch(opts: { bin: string; preArgs?: string[]; args: string[]; port: number; cwd?: string; readyTimeoutMs?: number }): Promise<{ child: ChildProcess; log: string[] }> {
+export async function launch(opts: { bin: string; preArgs?: string[]; args: string[]; port: number; cwd?: string; readyTimeoutMs?: number; /** chamada a cada checagem enquanto o servidor carrega o modelo */ onPoll?: (info: { elapsedMs: number; log: string[] }) => void }): Promise<{ child: ChildProcess; log: string[] }> {
+  const t0 = Date.now();
   const log: string[] = [];
   const push = (d: Buffer) => { for (const l of String(d).split(/\r?\n/)) if (l.trim()) { log.push(l); if (log.length > 80) log.shift(); } };
   const cp = spawn(opts.bin, [...(opts.preArgs ?? []), ...opts.args], { cwd: opts.cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -200,11 +233,14 @@ export async function launch(opts: { bin: string; preArgs?: string[]; args: stri
     } catch {
       // ainda carregando
     }
-    await new Promise((r) => setTimeout(r, 500));
+    opts.onPoll?.({ elapsedMs: Date.now() - t0, log });
+    await new Promise((r) => setTimeout(r, 400));
   }
   cp.kill();
   throw new Error(`o motor não ficou pronto a tempo. Últimas linhas:\n${log.slice(-8).join("\n")}`);
 }
+
+export const fluxRunningPort = (): number | null => (running?.ready ? running.port : null);
 
 export function stopFlux(): boolean {
   if (!child) return false;
@@ -229,23 +265,146 @@ export function modelPath(file: string): string {
   return full;
 }
 
+const vulkanServer = () => (isInstalled("vulkan") ? toolPath("vulkan", "llama-server") : null);
+
+/** Memória: escolher o modo, aplicar o swap (pede administrador) ou devolver o swap ao Windows. */
+export const fluxSetMemory = setMemoryConfig;
+export const fluxApplySwap = (sizeGb: number) => applySwap(sizeGb, vulkanServer());
+export const fluxAutoSwap = () => restoreAutoSwap(vulkanServer());
+
+function planWith(info: GgufInfo | null, profile: FluxProfile, unified: boolean, mem: { ramGb: number; swapGb: number; dedicatedVramGb: number }, readMBs: number | null = null): MemoryPlan {
+  return planMemory({ fileBytes: info?.fileBytes ?? 0, ctx: profile.ctx, kv: profile.kv, kvBytesPerTokenF16: info?.kvBytesPerToken || undefined, moe: !!info && info.experts > 0, unified, readMBs, ...mem });
+}
+
+/** Plano de memória para subir um modelo agora (espera a leitura do sistema). */
+async function planFor(info: GgufInfo | null, profile: FluxProfile, unified: boolean): Promise<MemoryPlan> {
+  const m = await probeMemory(vulkanServer());
+  return planWith(info, profile, unified, { ramGb: m.ramGb, swapGb: m.swap.totalGb, dedicatedVramGb: m.dedicatedVramGb });
+}
+
+// ---- Chave liga/desliga e carga sob demanda ----
+export interface FluxPrefs { enabled: boolean; model: string; profile: string }
+const PREFS_KEY = "flux:prefs";
+export const fluxPrefs = (): FluxPrefs => {
+  try { return { enabled: false, model: "", profile: "equilibrado", ...getKv<Partial<FluxPrefs>>(PREFS_KEY, {}) }; } catch { return { enabled: false, model: "", profile: "equilibrado" }; }
+};
+
+/** Estado da carga do modelo. O llama-server não informa a %: ela é uma ESTIMATIVA pelo tempo decorrido e pela velocidade medida do disco; vai a 100% quando o /health responde. */
+export interface LoadState { status: "loading" | "ready" | "error" | "idle"; model: string | null; percent: number; stage: string; error?: string; startedAt: number; estimated: true }
+let loadState: LoadState = { status: "idle", model: null, percent: 0, stage: "", startedAt: 0, estimated: true };
+const loadListeners = new Set<(s: LoadState) => void>();
+const setLoad = (s: Partial<LoadState>) => { loadState = { ...loadState, ...s }; for (const l of loadListeners) l(loadState); };
+
+/** Velocidade do disco do modelo, esperando a amostra terminar (até 4 s). */
+async function awaitDiskMBs(file: string): Promise<number | null> {
+  let v = diskReadMBs(file);
+  for (let i = 0; i < 20 && diskSpeeds.get(file)?.busy; i++) { await new Promise((r) => setTimeout(r, 200)); v = diskSpeeds.get(file)?.mbs ?? v; }
+  return v;
+}
+
+/** Texto da etapa a partir das linhas de log do servidor. */
+export function loadStage(log: string[]): string {
+  const t = log.join("\n");
+  if (/server_run_i: model loaded|listening on/.test(t)) return "iniciando o servidor";
+  if (/load_model: initializing/.test(t)) return "preparando o contexto";
+  return "lendo o modelo do disco";
+}
+/** % estimada: o tempo previsto vem do tamanho e da velocidade do disco. Até o previsto sobe linear até 90%; se demorar mais, continua devagar (nunca passa de 99% antes do servidor responder). */
+export function estimatePercent(elapsedMs: number, expectedSec: number, stage: string): number {
+  const x = elapsedMs / 1000 / Math.max(1, expectedSec);
+  const p = x <= 1 ? 90 * x : 90 + 9 * (1 - 1 / x);
+  return Math.round(stage === "lendo o modelo do disco" ? p : Math.max(p, 90));
+}
+
+let starting: Promise<RunningFlux> | null = null;
+
+/** Liga ou desliga a chave. Ligada, o motor sobe na primeira mensagem (ensureFlux); desligada, o processo é encerrado e a memória volta. */
+export function setFluxEnabled(enabled: boolean, model?: string, profile?: string): FluxPrefs {
+  const cur = fluxPrefs();
+  const next: FluxPrefs = { enabled, model: model ?? cur.model, profile: profile ?? cur.profile };
+  if (enabled) {
+    if (!next.model) throw new Error("Escolha um modelo antes de ligar o motor.");
+    modelPath(next.model);
+    if (!PROFILES.some((p) => p.id === next.profile)) throw new Error("Perfil inválido.");
+    resolveBin((PROFILES.find((p) => p.id === next.profile) ?? PROFILES[0]).backend);
+  } else {
+    stopFlux();
+    setLoad({ status: "idle", percent: 0, stage: "", error: undefined });
+  }
+  setKv(PREFS_KEY, next);
+  // Trocar de modelo ou perfil com o motor ligado: o processo atual não serve mais, a próxima mensagem sobe o novo.
+  if (enabled && running && (running.model !== next.model || running.profile !== next.profile)) stopFlux();
+  return next;
+}
+
+/** Garante o motor rodando (sobe na primeira mensagem). Chama onProgress enquanto o modelo carrega. */
+export async function ensureFlux(onProgress?: (s: LoadState) => void): Promise<{ port: number; loaded: boolean }> {
+  if (running?.ready && child && child.exitCode === null) return { port: running.port, loaded: false };
+  const prefs = fluxPrefs();
+  if (!prefs.enabled) throw new Error("O Zenith Flux está desligado. Ligue a chave em Configurações → Modo Strata → Zenith Flux.");
+  if (tuneJob?.status === "running") throw new Error("O Zenith Flux está medindo o modelo agora; tente de novo quando terminar.");
+  if (onProgress) loadListeners.add(onProgress);
+  try {
+    starting ??= startFlux(prefs.model, prefs.profile).finally(() => { starting = null; });
+    const r = await starting;
+    saveSettings(setFluxProvider(getSettings(), r.port));
+    return { port: r.port, loaded: true };
+  } finally {
+    if (onProgress) loadListeners.delete(onProgress);
+  }
+}
+
 export async function startFlux(file: string, profileId: string, opts: { threads?: number } = {}): Promise<RunningFlux> {
   const profile = PROFILES.find((p) => p.id === profileId) ?? PROFILES[0];
   const full = modelPath(file);
   const { bin, cwd } = resolveBin(profile.backend);
   stopFlux();
+  setLoad({ status: "loading", model: file, percent: 0, stage: "lendo o modelo do disco", error: undefined, startedAt: Date.now() });
+  try {
+    return await startFluxInner(file, profile, full, bin, cwd, opts);
+  } catch (e) {
+    setLoad({ status: "error", error: (e as Error).message });
+    throw e;
+  }
+}
+
+async function startFluxInner(file: string, profile0: FluxProfile, full: string, bin: string, cwd: string | undefined, opts: { threads?: number }): Promise<RunningFlux> {
+  let profile = profile0;
   const info = readGgufInfo(full);
   const port = await freePort(8091);
   const alias = file.replace(/\.gguf$/i, "");
-  const args = buildArgs(profile, { model: full, port, threads: opts.threads ?? defaultThreads(), moe: !!info && info.experts > 0, alias });
+  const cfg = memoryConfig();
+  let unified: UnifiedOpts | undefined;
+  if (cfg.unified) {
+    const plan = await planFor(info, profile, true);
+    if (plan.tier === "nao_cabe") throw new Error(plan.note);
+    const paging = plan.spillGb > 0;
+    // Passando da RAM, o contexto e o cache também encolhem: cada GB a menos é um GB a menos lido do disco.
+    if (paging) profile = { ...profile, ctx: Math.min(profile.ctx, 4096), kv: "q8_0" };
+    const mem = await probeMemory(isInstalled("vulkan") ? toolPath("vulkan", "llama-server") : null);
+    unified = { paging, discreteGpu: profile.backend === "vulkan" && mem.dedicatedVramGb > 0 };
+  }
+  const args = buildArgs(profile, { model: full, port, threads: opts.threads ?? defaultThreads(), moe: !!info && info.experts > 0, alias, unified });
   const r: RunningFlux = { model: file, profile: profile.id, backend: profile.backend, port, pid: undefined, startedAt: Date.now(), ready: false, log: [] };
-  const started = await launch({ bin, args, port, cwd });
+  const mbs = await awaitDiskMBs(file);
+  const sizeMb = (info?.fileBytes ?? 0) / 1048576;
+  // Tempo previsto: ler o arquivo na velocidade medida do disco, mais ~2 s de preparo. Sem medida, 3 s por GB.
+  const expectedSec = mbs ? sizeMb / mbs + 2 : (sizeMb / 1024) * 3;
+  const started = await launch({
+    bin, args, port, cwd,
+    onPoll: ({ elapsedMs, log }) => {
+      const stage = loadStage(log);
+      const late = stage === "lendo o modelo do disco" && elapsedMs / 1000 > expectedSec * 1.3;
+      setLoad({ stage: late ? `${stage} (mais lento que o previsto: o arquivo não estava no cache do sistema)` : stage, percent: Math.max(loadState.percent, estimatePercent(elapsedMs, expectedSec, stage)) });
+    },
+  });
   child = started.child;
   r.pid = child.pid;
   r.ready = true;
   r.log = started.log;
   running = r;
-  child.once("exit", () => { if (running === r) { running = null; child = null; } });
+  setLoad({ status: "ready", percent: 100, stage: "pronto" });
+  child.once("exit", () => { if (running === r) { running = null; child = null; setLoad({ status: "idle", percent: 0, stage: "" }); } });
   return r;
 }
 
@@ -320,7 +479,7 @@ export function lastTune(file: string): { rows: TuneRow[]; best: string; at: num
 const diskSpeeds = new Map<string, { at: number; mbs: number | null; busy: boolean }>();
 const SAMPLE = 32 * 1024 * 1024;
 
-/** Velocidade de leitura em MB/s (amostra de 32 MB no meio do arquivo), ou null enquanto mede. Se o trecho já está em cache, o número sai alto, o que também é verdade. */
+/** Velocidade de leitura em MB/s (amostra de 32 MB em posição sorteada do arquivo), ou null enquanto mede. Se o trecho já está em cache, o número sai alto, o que também é verdade. */
 export function diskReadMBs(file: string): number | null {
   const hit = diskSpeeds.get(file);
   if (hit && !hit.busy && Date.now() - hit.at < 10 * 60 * 1000) return hit.mbs;
@@ -332,7 +491,8 @@ export function diskReadMBs(file: string): number | null {
     try {
       fh = await fs.promises.open(modelPath(file), "r");
       const size = (await fh.stat()).size;
-      const at = Math.max(0, Math.floor(size / 2) - SAMPLE);
+      // Posição sorteada: uma posição fixa ficaria no cache do sistema depois da primeira leitura e passaria a medir a memória.
+      const at = Math.floor(Math.random() * Math.max(0, size - SAMPLE));
       const buf = Buffer.alloc(SAMPLE);
       const t0 = process.hrtime.bigint();
       const { bytesRead } = await fh.read(buf, 0, SAMPLE, at);
@@ -352,14 +512,42 @@ export function diskReadMBs(file: string): number | null {
 /** Segundos estimados para ler o arquivo do disco no primeiro carregamento (0 = rápido o bastante para ignorar). */
 export const coldLoadSeconds = (sizeGb: number, mbs: number | null) => (mbs && mbs < 800 ? Math.round((sizeGb * 1024) / mbs) : 0);
 
+/** Quanto do prompt o llama-server já leu (endpoint /slots, medido pelo próprio servidor). null se não está lendo. */
+export async function promptProgress(): Promise<{ done: number; total: number } | null> {
+  const port = running?.ready ? running.port : null;
+  if (!port) return null;
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/slots`, { signal: AbortSignal.timeout(1500) });
+    if (!r.ok) return null;
+    const slots = (await r.json()) as { is_processing?: boolean; n_prompt_tokens?: number; n_prompt_tokens_processed?: number }[];
+    const s = slots.find((x) => x.is_processing);
+    return s && s.n_prompt_tokens ? { done: Math.min(s.n_prompt_tokens_processed ?? 0, s.n_prompt_tokens), total: s.n_prompt_tokens } : null;
+  } catch {
+    return null;
+  }
+}
+
+export const fluxModelNames = (): string[] => [...modelFiles().keys()].sort();
+
+/** Estado leve (sem ler os modelos), para a tela consultar com frequência. */
+export function fluxState() {
+  const prefs = fluxPrefs();
+  const engine = (!prefs.enabled ? "off" : running?.ready ? "ready" : loadState.status === "loading" ? "loading" : "idle") as "off" | "idle" | "loading" | "ready";
+  return { engine, prefs, load: loadState, port: running?.ready ? running.port : null };
+}
+
 // ---- Estado e provedor ----
 export function fluxStatus() {
   const files = modelFiles();
+  const memory = cachedMemory(vulkanServer());
+  const config = memoryConfig();
+  const mem = { ramGb: memory?.ramGb ?? Math.round((os.totalmem() / 1024 ** 3) * 10) / 10, swapGb: memory?.swap.totalGb ?? 0, dedicatedVramGb: memory?.dedicatedVramGb ?? 0 };
   const withInfo = [...files.keys()].sort().map((name) => {
     const info = readGgufInfo(files.get(name)!);
     const sizeGb = info ? Math.round((info.fileBytes / 1024 ** 3) * 10) / 10 : 0;
     const readMBs = diskReadMBs(name);
-    return { name, sizeGb, moe: !!info && info.experts > 0, experts: info?.experts ?? 0, tune: lastTune(name), readMBs, coldLoadSeconds: coldLoadSeconds(sizeGb, readMBs) };
+    const plans = Object.fromEntries(PROFILES.map((p) => [p.id, planWith(info, p, config.unified, mem, readMBs)]));
+    return { name, sizeGb, moe: !!info && info.experts > 0, experts: info?.experts ?? 0, tune: lastTune(name), readMBs, coldLoadSeconds: coldLoadSeconds(sizeGb, readMBs), plans };
   });
   return {
     tag: LLAMA_TAG,
@@ -367,8 +555,15 @@ export function fluxStatus() {
     builds: { cpu: { installed: isInstalled("cpu"), mb: Math.round(BUILDS.cpu.size / 1048576) }, vulkan: { installed: isInstalled("vulkan"), mb: Math.round(BUILDS.vulkan.size / 1048576) } },
     install: installJob,
     running: running ? { ...running, log: running.log.slice(-6) } : null,
+    /** engine — off: chave desligada · idle: ligada, aguardando a 1ª mensagem · loading · ready */
+    ...fluxState(),
     tune: tuneJob,
     models: withInfo,
+    /** Pastas extras de modelos (têm prioridade sobre a pasta padrão) e a pasta padrão. */
+    modelDirs: fluxModelDirs(),
+    defaultModelsDir: MODELS_DIR,
+    memory,
+    memoryConfig: config,
     profiles: PROFILES,
     threads: defaultThreads(),
     ramGb: Math.round((os.totalmem() / 1024 ** 3) * 10) / 10,

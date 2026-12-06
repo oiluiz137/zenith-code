@@ -24,7 +24,7 @@ import fsSync from "node:fs";
 import { listHooks } from "./hooks.ts";
 import { runtimeInfo, listLocalModels, listLocalModelsDetailed, removeLocalModel, gpuInfo } from "./native.ts";
 import { strataStatus, setStrataMode } from "./strata.ts";
-import { fluxStatus, startInstall, startTune, startFlux, stopFlux, setFluxProvider } from "./flux.ts";
+import { fluxStatus, fluxState, startInstall, startTune, startFlux, stopFlux, setFluxProvider, setFluxEnabled, setFluxModelDirs, fluxRunningPort, fluxSetMemory, fluxApplySwap, fluxAutoSwap } from "./flux.ts";
 import { parseModelSource, listGguf, machineFit, listDownloads, startDownload, cancelDownload, clearFinished } from "./downloads.ts";
 import { ensureServers, reloadServers, mcpStatus, mcpConfigForUi, mergeMasked, saveProjectServer, deleteProjectServer, readProjectConfig, type ServerConfig } from "./mcp.ts";
 import { pickFolder, gitStatus, gitDiff, startJob, listJobs, stopJob } from "./workspace.ts";
@@ -256,6 +256,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   }
   // Zenith Flux: motor local para CPU, gráficos integrados e RAM (gerencia um llama-server do llama.cpp).
   if (p === "/api/flux" && method === "GET") return send(res, 200, fluxStatus());
+  if (p === "/api/flux/state" && method === "GET") return send(res, 200, fluxState());
   if (p.startsWith("/api/flux/") && method === "POST") {
     const body = await readBody(req);
     try {
@@ -265,6 +266,24 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         const r = await startFlux(String(body.model ?? ""), String(body.profile ?? "equilibrado"));
         saveSettings(setFluxProvider(getSettings(), r.port));
         return send(res, 200, r);
+      }
+      // Chave liga/desliga: ligada, o motor sobe na primeira mensagem; desligada, encerra o processo e libera a memória.
+      if (p === "/api/flux/enable") {
+        const enabled = body.enabled === true;
+        const prefs = setFluxEnabled(enabled, typeof body.model === "string" ? body.model : undefined, typeof body.profile === "string" ? body.profile : undefined);
+        saveSettings(setFluxProvider(getSettings(), enabled ? (fluxRunningPort() ?? 8091) : null));
+        return send(res, 200, prefs);
+      }
+      if (p === "/api/flux/model-dirs") return send(res, 200, { dirs: setFluxModelDirs(body.dirs) });
+      if (p === "/api/flux/memory")return send(res, 200, fluxSetMemory({ swapGb: body.swapGb, unified: body.unified }));
+      // Mexe no Windows (administrador + reinício): só com a confirmação explícita vinda da tela.
+      if (p === "/api/flux/swap") {
+        if (body.confirm !== true) throw new Error("Falta a confirmação para alterar o swap do Windows.");
+        return send(res, 200, await fluxApplySwap(Number(body.sizeGb)));
+      }
+      if (p === "/api/flux/swap-auto") {
+        if (body.confirm !== true) throw new Error("Falta a confirmação para devolver o swap ao Windows.");
+        return send(res, 200, await fluxAutoSwap());
       }
       if (p === "/api/flux/stop") {
         stopFlux();

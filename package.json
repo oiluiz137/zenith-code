@@ -1,7 +1,7 @@
 {
   "name": "zenith-code",
   "version": "1.0.4",
-  "description": "Zenith Code 1.0 — assistente de IA local e de nuvem com agente de código, ferramentas, skills e terminal.",
+  "description": "Zenith Code 1.0 â€” assistente de IA local e de nuvem com agente de cÃ³digo, ferramentas, skills e terminal.",
   "private": true,
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
@@ -19,7 +19,7 @@
     "format": "prettier --write \"{server,src,electron,scripts}/**/*.{ts,tsx,mjs,cjs,css}\"",
     "format:check": "prettier --check \"{server,src,electron,scripts}/**/*.{ts,tsx,mjs,cjs,css}\"",
     "check": "npm run typecheck && npm run lint && npm test",
-    "test": "tsx --test server/tests/core.test.ts server/tests/io.test.ts server/tests/downloads.test.ts server/tests/agent.test.ts server/tests/strata.test.ts server/tests/flux.test.ts"
+    "test": "tsx --test server/tests/core.test.ts server/tests/io.test.ts server/tests/downloads.test.ts server/tests/agent.test.ts server/tests/strata.test.ts server/tests/flux.test.ts server/tests/memory.test.ts server/tests/scaffold.test.ts"
   },
   "dependencies": {
     "@lydell/node-pty": "^1.2.0-beta.18",

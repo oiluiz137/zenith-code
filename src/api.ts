@@ -119,14 +119,33 @@ export interface StrataStatus {
   install: string;
 }
 export interface FluxTuneRow { id: string; label: string; backend: "cpu" | "vulkan"; threads: number; ppTps: number; tgTps: number; seconds: number }
-export interface FluxStatus {
+export interface FluxMemoryPlan { weightsGb: number; kvGb: number; needGb: number; ramBudgetGb: number; unifiedBudgetGb: number; tier: "ram" | "unificada" | "nao_cabe"; spillGb: number; worstCaseTps: number | null; note: string }
+export interface FluxMemoryInfo {
+  platform: string;
+  ramGb: number;
+  swap: { canApply: boolean; automatic: boolean | null; configuredGb: number | null; files: { path: string; allocatedGb: number; usedGb: number }[]; totalGb: number; drive: string | null; driveKind: "nvme" | "ssd" | "hdd" | "usb" | "desconhecido"; freeGb: number | null };
+  gpus: { name: string; memGb: number; integrated: boolean }[];
+  dedicatedVramGb: number;
+}
+export interface FluxState {
+  /** off: chave desligada · idle: ligada, o modelo carrega na 1ª mensagem · loading · ready */
+  engine: "off" | "idle" | "loading" | "ready";
+  prefs: { enabled: boolean; model: string; profile: string };
+  load: { status: "loading" | "ready" | "error" | "idle"; model: string | null; percent: number; stage: string; error?: string; startedAt: number; estimated: true };
+  port: number | null;
+}
+export interface FluxStatus extends FluxState {
   tag: string;
   downloadSupported: boolean;
   builds: { cpu: { installed: boolean; mb: number }; vulkan: { installed: boolean; mb: number } };
   install: { kind: "cpu" | "vulkan"; status: "running" | "done" | "error"; received: number; total: number; error?: string } | null;
   running: { model: string; profile: string; backend: string; port: number; startedAt: number; log: string[] } | null;
   tune: { model: string; status: "running" | "done" | "error"; step: string; rows: FluxTuneRow[]; best?: string; error?: string } | null;
-  models: { name: string; sizeGb: number; moe: boolean; experts: number; readMBs: number | null; coldLoadSeconds: number; tune: { rows: FluxTuneRow[]; best: string; at: number } | null }[];
+  models: { name: string; sizeGb: number; moe: boolean; experts: number; readMBs: number | null; coldLoadSeconds: number; plans: Record<string, FluxMemoryPlan>; tune: { rows: FluxTuneRow[]; best: string; at: number } | null }[];
+  modelDirs: string[];
+  defaultModelsDir: string;
+  memory: FluxMemoryInfo | null;
+  memoryConfig:{ swapGb: number; unified: boolean };
   profiles: { id: string; label: string; backend: "cpu" | "vulkan"; ctx: number; note: string }[];
   threads: number;
   ramGb: number;
@@ -214,6 +233,12 @@ export const api = {
   fluxInstall: (kind: "cpu" | "vulkan") => call<unknown>("POST", "/api/flux/install", { kind }),
   fluxTune: (model: string) => call<unknown>("POST", "/api/flux/tune", { model }),
   fluxStart: (model: string, profile: string) => call<unknown>("POST", "/api/flux/start", { model, profile }),
+  fluxMemory: (patch: { swapGb?: number; unified?: boolean }) => call<{ swapGb: number; unified: boolean }>("POST", "/api/flux/memory", patch),
+  fluxSwap: (sizeGb: number) => call<{ info: FluxMemoryInfo; rebootRequired: boolean; matches: boolean }>("POST", "/api/flux/swap", { sizeGb, confirm: true }),
+  fluxSwapAuto: () => call<FluxMemoryInfo>("POST", "/api/flux/swap-auto", { confirm: true }),
+  fluxModelDirs: (dirs: string[]) => call<{ dirs: string[] }>("POST", "/api/flux/model-dirs", { dirs }),
+  fluxState: () => call<FluxState>("GET", "/api/flux/state"),
+  fluxEnable: (enabled: boolean, model?: string, profile?: string) => call<FluxState["prefs"]>("POST", "/api/flux/enable", { enabled, model, profile }),
   fluxStop: () => call<unknown>("POST", "/api/flux/stop", {}),
   localModels: () => call<{ name: string; size: number; loaded: boolean }[]>("GET", "/api/local-models"),
   removeLocalModel: (name: string) => call<{ ok: boolean }>("DELETE", `/api/local-models/${encodeURIComponent(name)}`),

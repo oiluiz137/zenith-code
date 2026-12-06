@@ -626,3 +626,24 @@ html.desktop .settings-main { position: relative; }
 .error-text { color: var(--danger); }
 .dl-bar { height: 6px; border-radius: 999px; background: var(--hover); overflow: hidden; margin: 6px 0 4px; }
 .dl-bar > div { height: 100%; background: var(--accent); transition: width .4s linear; }
+
+.flux-memory { margin-top: 14px; border-top: 1px solid var(--line, rgba(128,128,128,.25)); padding-top: 8px; }
+.flux-memory h4 { margin: 12px 0 6px; font-size: 14px; }
+.flux-memory .banner { width: auto; margin: 0 0 8px; }
+.flux-memory .check { display: flex; gap: 8px; align-items: center; margin: 6px 0; cursor: pointer; }
+
+.switch-row { display: flex; align-items: center; gap: 10px; margin: 12px 0 6px; cursor: pointer; }
+.switch-row input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch { width: 38px; height: 22px; border-radius: 11px; background: var(--hover, rgba(128,128,128,.3)); position: relative; flex: none; transition: background .2s; }
+.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--ink-2, #888); transition: transform .2s, background .2s; }
+.switch-row input:checked + .switch { background: var(--accent); }
+.switch-row input:checked + .switch::after { transform: translateX(16px); background: #fff; }
+.switch-row input:focus-visible + .switch { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch-row input:disabled + .switch { opacity: .5; }
+.phase-line { margin: 4px auto 8px; width: min(760px, calc(100% - 48px)); font-size: 13px; color: var(--ink-2); display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.phase-line.idle { opacity: .85; }
+.phase-line .dl-bar { flex-basis: 100%; }
+.phase-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: phase-pulse 1.2s ease-in-out infinite; flex: none; }
+.phase-dot.off { background: var(--ink-2); animation: none; opacity: .6; }
+@keyframes phase-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .phase-dot { animation: none; } }

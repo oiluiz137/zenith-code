@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { StoredMessage, ToolCall } from "../../server/types";
 import { Markdown } from "./Markdown";
+import { PhaseLine, type PhaseInfo } from "./ModelStatus";
 import { Icon } from "./Icons";
 import { htmlBlocks } from "./ArtifactPreview";
 import { EditsReview } from "./EditsReview";
@@ -77,8 +78,11 @@ export function splitThinking(content: string): { thinking: string; text: string
   const m = /^\s*<think>([\s\S]*?)<\/think>\s*/.exec(content);
   const out = m ? { thinking: m[1].trim(), text: content.slice(m[0].length) } : { thinking: "", text: content };
   // [DIRETO] é a marca com que o modelo avisa ao modo proativo que o pedido não exige trabalho; não é para o usuário.
-  return { ...out, text: out.text.replace(/^\s*\[DIRETO\]\s*/, "") };
+  return { ...out, text: stripDirect(out.text) };
 }
+
+/** Tira a marca [DIRETO] do começo e o [/DIRETO] solto no fim (alguns modelos fecham a marca como uma tag). */
+export const stripDirect = (text: string) => text.replace(/^\s*\[DIRETO\]\s*/, "").replace(/\s*\[\/DIRETO\]\s*$/, "");
 
 function Thinking({ text, live = false }: { text: string; live?: boolean }) {
   const [open, setOpen] = useState(false);
@@ -267,13 +271,14 @@ export function AssistantMessage({ m, results, edits = [], onEditsChanged, onNot
   );
 }
 
-export function LiveAssistant({ text, thinking = "", tools, perms, onAnswer }: { text: string; thinking?: string; tools: LiveTool[]; perms: LivePerm[]; onAnswer: (id: string, d: "once" | "always" | "deny") => void }) {
+export function LiveAssistant({ text, thinking = "", tools, perms, phase = null, onAnswer }: { text: string; thinking?: string; tools: LiveTool[]; perms: LivePerm[]; phase?: PhaseInfo | null; onAnswer: (id: string, d: "once" | "always" | "deny") => void }) {
   return (
     <div className="msg assistant">
       {tools.length > 0 && <ToolGroup calls={tools} />}
       {perms.map((p) => <PermissionCard key={p.id} p={p} onAnswer={onAnswer} />)}
       {thinking && !text && <Thinking text={thinking} live />}
-      {text.replace(/^\s*\[DIRETO\]\s*/, "") ? <div className="body"><Markdown text={text.replace(/^\s*\[DIRETO\]\s*/, "")} /></div> : thinking ? null : <div className="typing"><span /><span /><span /></div>}
+      {stripDirect(text) ? <div className="body"><Markdown text={stripDirect(text)} /></div> : thinking || phase ? null : <div className="typing"><span /><span /><span /></div>}
+      <PhaseLine phase={phase} />
     </div>
   );
 }

@@ -79,11 +79,33 @@ export interface Assessment {
   reason?: string;
 }
 
-/** Julga a resposta final de uma rodada. `toolsUsed` conta as chamadas de ferramenta feitas neste pedido. */
-export function assessReply(input: { request: string; reply: string; toolsUsed: number }): Assessment {
+const FILE_NAME = /\b[\w-]+\.(js|jsx|ts|tsx|mjs|cjs|py|json|md|txt|html|css|java|c|cpp|h|cs|go|rs|rb|php|sh|ps1|yml|yaml|toml|sql|csv)\b/;
+
+/** O pedido é de trabalho em arquivos (verbo de trabalho + arquivo/código): responder só com texto não resolve. */
+export function needsTools(request: string): boolean {
+  const t = norm(request);
+  return WORK_VERBS.test(t) && (FILE_WORDS.test(t) || FILE_NAME.test(t));
+}
+
+// Afirmações de que algo foi executado ou testado (sem ter rodado nada, o modelo pequeno costuma inventar).
+const RAN_CLAIM = /\b(testes? (\w+ )?(passaram|passou|rodaram|executados?|ok)|todos os testes|tests? (all )?pass(ed)?|executei|rodei|compilei|fiz o build|build (passou|ok)|ran the tests)\b/;
+
+/** A resposta afirma que rodou/testou algo? */
+export function claimsExecution(reply: string): boolean {
+  return RAN_CLAIM.test(norm(reply));
+}
+
+/** Julga a resposta final de uma rodada. `toolsUsed` conta as chamadas de ferramenta; `commandsRun`, só as execuções de comando. */
+export function assessReply(input: { request: string; reply: string; toolsUsed: number; commandsRun?: number; lastCommandFailed?: boolean }): Assessment {
   const reply = input.reply.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
   if (!reply) return { ok: false, reason: "a resposta veio vazia" };
-  if (reply.startsWith(CONFIRMED_MARK) || reply.startsWith(DIRECT_MARK)) return { ok: true };
+  if (input.lastCommandFailed) return { ok: false, reason: "o último comando que você rodou falhou (testes ou build com erro); corrija o código e rode de novo antes de responder" };
+  if (claimsExecution(reply) && (input.commandsRun ?? input.toolsUsed) === 0) return { ok: false, reason: "a resposta afirma que testou ou executou algo, mas nenhum comando foi rodado (use run_command ou diga que não foi verificado)" };
+  if (reply.startsWith(DIRECT_MARK)) {
+    if (input.toolsUsed === 0 && needsTools(input.request)) return { ok: false, reason: "o pedido envolve arquivos ou código e você respondeu [DIRETO] sem usar ferramentas (não leu nem alterou nada)" };
+    return { ok: true };
+  }
+  if (reply.startsWith(CONFIRMED_MARK)) return { ok: true };
   if (tokens(reply).length >= 3 && overlapWithRequest(input.request, reply) >= 0.85 && reply.length <= input.request.length * 1.5 + 40) {
     return { ok: false, reason: "a resposta só repete o pedido, sem entregar nada novo" };
   }
