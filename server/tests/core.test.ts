@@ -8,6 +8,10 @@ import { contextCategories } from "../workspace.ts";
 import { lineDiff, toHunks, revertHunks } from "../diff.ts";
 import { systemPrompt } from "../agent.ts";
 import { tiersOf } from "../providers.ts";
+import { parseCsv, toNumber, analyzeCsv } from "../tables.ts";
+import fs from "node:fs";
+import os from "node:os";
+import { git, gitInit, gitInfo, gitCommit, gitCreateBranch, gitLog, validBranchName } from "../git.ts";
 import { parseSearchOutput, parseQueries, dropUnknownCitations, sourcesMarkdown, keywords, relevance } from "../research.ts";
 import { resolveInside, permissionKey, describeAction, parseDuckHtml, parseDuckLite, parseBing, parseWikipedia } from "../tools.ts";
 
@@ -163,4 +167,41 @@ test("modelos: separa pagos, gratuitos e gratuitos com limites", () => {
     { id: "c/sem-preco" },
   ]);
   assert.deepEqual(t, { "a/pago": "pago", "b/modelo:free": "limitado", "openrouter/auto-gratis": "gratuito" });
+});
+test("git: nomes de ramo, init, commit, ramo novo e histórico", async () => {
+  assert.deepEqual(["feat/x", "a b", "-x", "a..b", "ok_1.2"].map(validBranchName), [true, false, false, false, true]);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zenith-git-"));
+  try {
+    assert.equal((await gitInfo(dir)).isRepo, false);
+    assert.ok((await gitInit(dir)).ok);
+    await git(dir, ["config", "user.name", "Teste"]);
+    await git(dir, ["config", "user.email", "teste@example.com"]);
+    assert.equal((await gitCommit(dir, "vazio")).ok, false);
+    fs.writeFileSync(path.join(dir, "a.txt"), "um\n");
+    fs.writeFileSync(path.join(dir, "b.txt"), "dois\n");
+    assert.equal((await gitCommit(dir, "")).ok, false);
+    assert.equal((await gitCommit(dir, "só o a", ["../fora.txt"])).ok, false);
+    assert.ok((await gitCommit(dir, "só o a", ["a.txt"])).ok);
+    assert.ok((await gitCommit(dir, "agora o b")).ok);
+    assert.ok((await gitCreateBranch(dir, "feat/novo")).ok);
+    const info = await gitInfo(dir);
+    assert.equal(info.branch, "feat/novo");
+    assert.deepEqual(info.branches.sort(), ["feat/novo", "main"]);
+    assert.deepEqual((await gitLog(dir)).map((c) => c.subject), ["agora o b", "só o a"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+test("tabelas: CSV com aspas, números brasileiros, perfil e agrupamento", () => {
+  const csv = 'categoria;valor;nota\n"Bebidas; frias";"1.234,50";a\nComida;200;b\nBebidas;100,5;c\n';
+  assert.deepEqual(parseCsv(csv)[1], ["Bebidas; frias", "1.234,50", "a"]);
+  assert.equal(toNumber("1.234,56"), 1234.56);
+  assert.equal(toNumber("1,234.56"), 1234.56);
+  assert.equal(toNumber("12,5"), 12.5);
+  assert.equal(toNumber("abc"), null);
+  const perfil = analyzeCsv(csv);
+  assert.ok(perfil.includes("3 linhas, 3 colunas") && perfil.includes("**valor** (numérica)") && perfil.includes("**categoria** (texto)"));
+  const grupos = analyzeCsv(csv, { groupBy: "categoria", value: "valor" });
+  assert.ok(grupos.indexOf("Bebidas; frias") < grupos.indexOf("Comida"));
+  assert.ok(analyzeCsv(csv, { groupBy: "xx" }).includes("não existe"));
 });

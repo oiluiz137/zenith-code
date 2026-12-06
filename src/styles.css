@@ -552,3 +552,13 @@ html.desktop .settings-main { position: relative; }
 .tier-group { display: flex; flex-direction: column; }
 .tier-head { display: flex !important; align-items: center; gap: 8px; padding: 6px 10px !important; font-size: 12px !important; font-weight: 600; color: var(--muted) !important; }
 .tier-head:hover { color: var(--ink) !important; }
+
+/* Git pelo app */
+.git-branch { flex: 1; min-width: 0; padding: 4px 8px; font-size: 13px; }
+.git-file input[type="checkbox"] { width: 15px; height: 15px; padding: 0; accent-color: var(--accent); flex: none; }
+.link-plain { text-align: left; color: var(--ink-2); font-size: 13px; }
+.link-plain:hover { color: var(--ink); text-decoration: underline; }
+.git-commit { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--line); padding-top: 10px; margin-top: 4px; }
+.git-commit textarea { font-size: 13px; resize: vertical; }
+.git-log code { background: none; color: var(--muted); padding: 0; }
+.git-log { font-size: 13px; min-height: 26px; }

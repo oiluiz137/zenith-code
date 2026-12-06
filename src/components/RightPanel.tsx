@@ -6,6 +6,7 @@ import { htmlBlocks } from "./ArtifactPreview";
 import { Terminal } from "./Terminal";
 import { MODE_LABELS } from "./Composer";
 import { EditsReview } from "./EditsReview";
+import { GitPanel } from "./GitPanel";
 import type { AgentEdit } from "../api";
 
 export type PanelTab = "visao" | "terminal" | "tarefas" | "navegador" | "arquivos" | "alteracoes" | "auditoria";
@@ -35,6 +36,8 @@ interface Props {
   onClose: () => void;
   onNotice: (msg: string) => void;
   onOpenSettings: () => void;
+  providerId: string;
+  model: string;
   edits: AgentEdit[];
   onEditsChanged: () => void;
 }
@@ -65,7 +68,7 @@ export function RightPanel(p: Props) {
             <h4 className="rsub">Edições do agente</h4>
             {p.edits.length === 0 ? <p className="hint">O agente ainda não alterou arquivos nesta conversa.</p> : <EditsReview edits={p.edits} onChanged={p.onEditsChanged} onNotice={p.onNotice} compact />}
             <h4 className="rsub">Git</h4>
-            <GitView conversationId={p.conversationId} streaming={p.streaming} />
+            <GitPanel conversationId={p.conversationId} streaming={p.streaming} providerId={p.providerId} model={p.model} onNotice={p.onNotice} />
           </div>
         )}
         {p.tab === "auditoria" && <div className="rpad"><Audit messages={p.messages} /></div>}

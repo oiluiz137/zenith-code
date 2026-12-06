@@ -9,6 +9,18 @@ export interface Project {
   createdAt: number;
 }
 
+export interface GitInfoData {
+  isRepo: boolean;
+  branch?: string;
+  branches: string[];
+  remote?: string;
+  ahead: number;
+  behind: number;
+  hasCommits: boolean;
+  userName?: string;
+  ghAvailable: boolean;
+}
+
 export interface AgentEdit {
   id: string;
   relPath: string;
@@ -88,6 +100,9 @@ export const api = {
   skillFile: (name: string) => call<{ content: string; origin: "projeto" | "app" }>("GET", `/api/skills/${encodeURIComponent(name)}`),
   saveSkill: (name: string, content: string) => call<{ ok: boolean }>("PUT", `/api/skills/${encodeURIComponent(name)}`, { content }),
   deleteSkill: (name: string) => call<{ ok: boolean }>("DELETE", `/api/skills/${encodeURIComponent(name)}`),
+  gitInfo: (conversationId?: string) => call<GitInfoData>("GET", `/api/git/info${conversationId ? `?conversationId=${conversationId}` : ""}`),
+  gitLog: (conversationId?: string) => call<{ hash: string; subject: string; author: string; when: string }[]>("GET", `/api/git/log${conversationId ? `?conversationId=${conversationId}` : ""}`),
+  gitAction: (action: "init" | "branch" | "switch" | "commit" | "push" | "pr" | "suggest", body: Record<string, unknown>) => call<{ ok?: boolean; message: string }>("POST", `/api/git/${action}`, body),
   jailbreakText: () => call<{ text: string }>("GET", "/api/jailbreak"),
   modelsDir: (open = false) => call<{ path: string }>(open ? "POST" : "GET", "/api/models-dir"),
   edits: (conversationId: string) => call<AgentEdit[]>("GET", `/api/edits?conversationId=${encodeURIComponent(conversationId)}`),

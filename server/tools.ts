@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type { ToolSpec, Settings } from "./types.ts";
+import { analyzeCsv } from "./tables.ts";
 
 export type Risk = "read" | "write" | "exec" | "network";
 
@@ -28,6 +29,12 @@ export const TOOLS: ToolDef[] = [
     description: "Search for a text string in workspace files. Returns matching lines with file and line number.",
     risk: "read",
     parameters: { type: "object", properties: { query: { type: "string" }, path: { type: "string" } }, required: ["query"] },
+  },
+  {
+    name: "analyze_csv",
+    description: "Analyze a CSV/TSV table in the workspace: column profile (types, min/max/mean/median, top values) or, with group_by (and optionally value), a grouped summary with a text bar chart.",
+    risk: "read",
+    parameters: { type: "object", properties: { path: { type: "string" }, group_by: { type: "string", description: "Column to group by." }, value: { type: "string", description: "Numeric column to sum per group." } }, required: ["path"] },
   },
   {
     name: "write_file",
@@ -123,6 +130,12 @@ export async function executeTool(name: string, args: Record<string, unknown>, s
       case "read_file": {
         const file = resolveInside(ws, String(args.path ?? ""));
         return { ok: true, output: clip(fs.readFileSync(file, "utf8")) };
+      }
+      case "analyze_csv": {
+        const file = resolveInside(ws, String(args.path ?? ""));
+        const st = fs.statSync(file);
+        if (st.size > 20_000_000) return { ok: false, output: "Arquivo grande demais (limite de 20 MB)." };
+        return { ok: true, output: clip(analyzeCsv(fs.readFileSync(file, "utf8"), { groupBy: args.group_by ? String(args.group_by) : undefined, value: args.value ? String(args.value) : undefined })) };
       }
       case "search_text": {
         const base = resolveInside(ws, String(args.path ?? ""));

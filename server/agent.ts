@@ -37,7 +37,7 @@ const REMEMBER_TOOL: ToolSpec = {
 };
 
 /** Ferramentas que o subagente pode usar: só leitura e web. */
-const SUBAGENT_TOOLS = new Set(["list_dir", "read_file", "search_text", "web_search", "web_fetch"]);
+const SUBAGENT_TOOLS = new Set(["list_dir", "read_file", "search_text", "analyze_csv", "web_search", "web_fetch"]);
 const SUBAGENT_STEPS = 8;
 
 export interface ToolFlags {

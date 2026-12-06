@@ -15,7 +15,8 @@ import {
 import { lineDiff, toHunks, revertHunks } from "./diff.ts";
 import { runTurn, memoryPath, memoryText, systemPrompt, jailbreakText } from "./agent.ts";
 import { conversationFolder } from "./store.ts";
-import { listModels, getModelTiers } from "./providers.ts";
+import { listModels, getModelTiers, streamChat } from "./providers.ts";
+import { gitInfo, gitLog, gitInit, gitCreateBranch, gitSwitch, gitCommit, gitPush, gitPr, gitChangeSummary } from "./git.ts";
 import { resolvePermission, type Decision } from "./permissions.ts";
 import { resolveInside, runCommand } from "./tools.ts";
 import fsSync from "node:fs";
@@ -365,6 +366,48 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     return b ? send(res, 200, b) : send(res, 404, { error: "Lote não encontrado" });
   }
 
+  // ---- Git pelo app ----
+  if (p.startsWith("/api/git/") && !["/api/git/status", "/api/git/diff"].includes(p)) {
+    const convId = (method === "GET" ? url.searchParams.get("conversationId") : null) ?? null;
+    const body = method === "GET" ? {} : await readBody(req);
+    const conv = convId ?? (body.conversationId ? String(body.conversationId) : null);
+    const folder = (conv ? conversationFolder(conv) : null) ?? getSettings().workspace;
+    if (method === "GET" && p === "/api/git/info") return send(res, 200, await gitInfo(folder));
+    if (method === "GET" && p === "/api/git/log") return send(res, 200, await gitLog(folder));
+    const reply = (r: { ok: boolean; out: string }) => send(res, r.ok ? 200 : 400, r.ok ? { ok: true, message: r.out } : { error: r.out });
+    if (method === "POST" && p === "/api/git/init") return reply(await gitInit(folder));
+    if (method === "POST" && p === "/api/git/branch") return reply(await gitCreateBranch(folder, String(body.name ?? "")));
+    if (method === "POST" && p === "/api/git/switch") return reply(await gitSwitch(folder, String(body.name ?? "")));
+    if (method === "POST" && p === "/api/git/commit") return reply(await gitCommit(folder, String(body.message ?? ""), Array.isArray(body.files) ? body.files.map(String) : undefined));
+    if (method === "POST" && p === "/api/git/push") return reply(await gitPush(folder));
+    if (method === "POST" && p === "/api/git/pr") return reply(await gitPr(folder, String(body.title ?? ""), String(body.body ?? "")));
+    if (method === "POST" && p === "/api/git/suggest") {
+      const settings = getSettings();
+      const stored = settings.providers.find((x) => x.id === (body.providerId ?? settings.defaultProvider));
+      const model = String(body.model || settings.defaultModel || "");
+      if (!stored || !model) return send(res, 400, { error: "Escolha um provedor e um modelo." });
+      const summary = await gitChangeSummary(folder, stored.kind === "native" ? 3000 : 12000);
+      if (!summary.trim()) return send(res, 400, { error: "Não há alterações para descrever." });
+      try {
+        const r = await streamChat({
+          provider: { ...stored, apiKey: revealSecret(stored.apiKey ?? "") },
+          model,
+          messages: [
+            { role: "system", content: "Escreva a mensagem de um commit git para as alterações abaixo. Responda SÓ com a mensagem: uma primeira linha de até 72 caracteres, no imperativo, no idioma pt-BR; se necessário, uma linha em branco e até 3 linhas de detalhe. Sem aspas, sem crases, sem explicações." },
+            { role: "user", content: summary },
+          ],
+          tools: [],
+          signal: new AbortController().signal,
+          onDelta: () => undefined,
+          temperature: 0.3,
+          maxTokens: 300,
+        });
+        return send(res, 200, { message: r.content.replace(/^```\w*\n?|```$/g, "").trim() });
+      } catch (e) {
+        return send(res, 502, { error: (e as Error).message });
+      }
+    }
+  }
   if (method === "GET" && p === "/api/git/diff") {
     const conv = url.searchParams.get("conversationId");
     const folder = (conv ? conversationFolder(conv) : null) ?? getSettings().workspace;

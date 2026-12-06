@@ -759,6 +759,8 @@ export default function App() {
             onClose={() => setPanelOpen(false)}
             onNotice={setToast}
             onOpenSettings={() => openSettings("mcp")}
+            providerId={providerId}
+            model={model}
             edits={edits}
             onEditsChanged={loadEdits}
           />
