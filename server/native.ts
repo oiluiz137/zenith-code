@@ -9,7 +9,18 @@ import type { ChatMessage, ToolCall, ToolSpec } from "./types.ts";
 import { MODELS_DIR } from "./paths.ts";
 export { MODELS_DIR };
 
+/** Contexto usado enquanto nenhum modelo está carregado (e mínimo ao calcular o automático). */
 export const CONTEXT_SIZE = 8192;
+/** Teto do contexto automático: acima disso o cache KV consome memória demais para o ganho em CPU/notebook. */
+const CONTEXT_CAP = 32768;
+
+/** Tamanho real do contexto do modelo carregado (calculado conforme o modelo e a memória livre). */
+export function activeContextSize(): number {
+  return loaded?.context.contextSize ?? CONTEXT_SIZE;
+}
+
+/** Modelos Qwen4 usam outro formato de ferramentas (XML) e raciocínio sempre ligado. */
+export const isQwen4 = (file: string) => /qwen4/i.test(path.basename(file));
 
 /** Conta tokens com o tokenizador do modelo carregado. Retorna null se nenhum modelo estiver carregado. */
 export function countTokens(text: string): number | null {
@@ -66,7 +77,10 @@ async function ensureLoaded(modelFile: string): Promise<Loaded> {
   }
   const llama = await getRuntime();
   const model = await llama.loadModel({ modelPath: full });
-  const context = await model.createContext({ contextSize: CONTEXT_SIZE });
+  // Contexto automático: o maior que cabe na memória livre, entre 4096 e min(contexto de treino, 32k).
+  // Se falhar por falta de memória, cai para o tamanho mínimo.
+  const max = Math.max(CONTEXT_SIZE, Math.min(model.trainContextSize || CONTEXT_SIZE, CONTEXT_CAP));
+  const context = await model.createContext({ contextSize: { min: 4096, max } }).catch(() => model.createContext({ contextSize: 4096 }));
   // Uma sequência de contexto por modelo, criada uma vez e reutilizada em todos os turnos.
   const completion = new LlamaCompletion({ contextSequence: context.getSequence() });
   loaded = { path: full, model, context, completion };
@@ -74,7 +88,8 @@ async function ensureLoaded(modelFile: string): Promise<Loaded> {
 }
 
 /** Monta o prompt no formato de chat do Qwen (ChatML) com definições de ferramenta. */
-export function buildPrompt(messages: ChatMessage[], tools: ToolSpec[], thinking = false): string {
+export function buildPrompt(messages: ChatMessage[], tools: ToolSpec[], thinking = false, qwen4 = false): string {
+  if (qwen4) return buildPromptQwen4(messages, tools);
   const toolLines = tools.map((t) => JSON.stringify({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
   const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
   let out = "";
@@ -96,6 +111,55 @@ export function buildPrompt(messages: ChatMessage[], tools: ToolSpec[], thinking
   // Sem raciocínio: bloco <think> vazio (o Qwen3 responde direto). Com raciocínio: deixa o bloco aberto.
   out += thinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
   return out;
+}
+
+/** Formato do template oficial do Qwen4: ferramentas e chamadas em XML, papel "tool", raciocínio sempre aberto. */
+function buildPromptQwen4(messages: ChatMessage[], tools: ToolSpec[]): string {
+  const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n") || "Reasoning effort is set to high.";
+  let out = `<|im_start|>system\n${system}`;
+  if (tools.length) {
+    const lines = tools.map((t) => JSON.stringify({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
+    out += `\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n${lines.join("\n")}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>`;
+  }
+  out += "<|im_end|>\n";
+  for (const m of messages) {
+    if (m.role === "system") continue;
+    if (m.role === "user") out += `<|im_start|>user\n${m.content}<|im_end|>\n`;
+    else if (m.role === "tool") out += `<|im_start|>tool\n${m.content}\n<|im_end|>\n`;
+    else {
+      let body = stripThinking(m.content ?? "");
+      for (const tc of m.toolCalls ?? []) {
+        body += `\n<tool_call>\n<function=${tc.name}>`;
+        for (const [k, v] of Object.entries(tc.args ?? {})) body += `\n<parameter=${k}>\n${typeof v === "string" ? v : JSON.stringify(v)}\n</parameter>`;
+        body += "\n</function>\n</tool_call>";
+      }
+      out += `<|im_start|>assistant\n${body.trim()}<|im_end|>\n`;
+    }
+  }
+  return out + "<|im_start|>assistant\n<think>\n";
+}
+
+/** Lê chamadas no formato XML do Qwen4: <function=nome><parameter=chave>valor</parameter></function>. */
+function parseXmlCall(body: string): { name: string; args: Record<string, unknown> } | null {
+  const f = /<function=([^>\s]+)>([\s\S]*?)(?:<\/function>|$)/.exec(body);
+  if (!f) return null;
+  const args: Record<string, unknown> = {};
+  const re = /<parameter=([^>\s]+)>\n?([\s\S]*?)\n?<\/parameter>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(f[2]))) {
+    const raw = m[2];
+    let val: unknown = raw;
+    // Valores que parecem JSON (números, booleanos, objetos, listas) viram o tipo certo; texto fica texto.
+    if (/^\s*(?:-?\d+(?:\.\d+)?|true|false|null|\{[\s\S]*\}|\[[\s\S]*\])\s*$/.test(raw)) {
+      try {
+        val = JSON.parse(raw);
+      } catch {
+        val = raw;
+      }
+    }
+    args[m[1]] = val;
+  }
+  return { name: f[1], args };
 }
 
 /** Remove blocos <think>...</think> (e um bloco aberto no fim) de um texto. */
@@ -148,6 +212,11 @@ export function parseOutput(raw: string): { content: string; toolCalls: ToolCall
   let m: RegExpExecArray | null;
   while ((m = re.exec(cleaned))) {
     spans.push({ start: m.index, end: m.index + m[0].length });
+    const xml = m[1].startsWith("<function=") ? parseXmlCall(m[1]) : null;
+    if (xml) {
+      toolCalls.push({ id: `call_${toolCalls.length + 1}_${Date.now()}`, name: xml.name, args: xml.args });
+      continue;
+    }
     try {
       const obj = JSON.parse(m[1]);
       toolCalls.push({ id: `call_${toolCalls.length + 1}_${Date.now()}`, name: String(obj.name ?? ""), args: obj.arguments ?? {} });
@@ -196,9 +265,11 @@ export function generate(opts: GenerateOptions): Promise<{ content: string; tool
 
 async function doGenerate(opts: GenerateOptions): Promise<{ content: string; toolCalls: ToolCall[]; thinking?: string }> {
   const { completion } = await ensureLoaded(opts.modelFile);
-  const prompt = buildPrompt(opts.messages, opts.tools, !!opts.thinking);
+  const q4 = isQwen4(opts.modelFile);
+  const prompt = buildPrompt(opts.messages, opts.tools, !!opts.thinking, q4);
   // O prompt já termina com "<think>\n"; o texto gerado começa dentro do bloco de raciocínio.
-  let raw = opts.thinking ? "<think>\n" : "";
+  // No Qwen4 o raciocínio é sempre aberto, mas só é mostrado como tal quando o usuário o liga.
+  let raw = opts.thinking || q4 ? "<think>\n" : "";
   let shownThinking = "";
   let shown = "";
   let stopped = false;

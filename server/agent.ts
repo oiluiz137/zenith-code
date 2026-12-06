@@ -16,7 +16,8 @@ import { loadSkills, skillsIndex, type Skill } from "./skills.ts";
 import { runHooks } from "./hooks.ts";
 import { callMcpTool, ensureServers, mcpTools, mcpInstructions } from "./mcp.ts";
 import { contextBreakdown, type ContextParts, type ContextBreakdown } from "./workspace.ts";
-import { CONTEXT_SIZE, countTokens, stripThinking } from "./native.ts";
+import { doctorReport } from "./doctor.ts";
+import { activeContextSize, countTokens, stripThinking } from "./native.ts";
 import { revealSecret } from "./secrets.ts";
 
 const MAX_STEPS = 15;
@@ -111,7 +112,7 @@ export function availableTools(flags: ToolFlags, agents: AgentDef[]): { builtin:
 }
 
 /** Janela de contexto do provedor: a do servidor local, ou a configurada para a nuvem. */
-export const contextLimitFor = (settings: Settings, provider?: ProviderConfig) => (provider?.kind === "native" ? CONTEXT_SIZE : Math.max(4096, settings.contextWindow || 128000));
+export const contextLimitFor = (settings: Settings, provider?: ProviderConfig) => (provider?.kind === "native" ? activeContextSize() : Math.max(4096, settings.contextWindow || 128000));
 
 /** Tudo o que ocupa a janela de contexto desta conversa, separado por categoria (mesma montagem do turno). */
 export async function contextParts(conversationId: string, settings: Settings, mode: Mode, skills: Skill[], flags: ToolFlags, agents: AgentDef[], query: string): Promise<ContextParts> {
@@ -171,6 +172,16 @@ export async function runTurn(p: TurnParams): Promise<void> {
     if (userText.trim() === "/skills") {
       appendMessage(p.conversationId, { role: "user", content: p.text });
       const reply = skills.length ? skills.map((s) => `- **${s.name}** — ${s.description}`).join("\n") : "Nenhuma skill encontrada em `.zenith/skills/` da pasta de trabalho.";
+      appendMessage(p.conversationId, { role: "assistant", content: reply });
+      p.emit({ type: "delta", text: reply });
+      p.emit({ type: "done" });
+      return;
+    }
+
+    // /doctor: diagnóstico do ambiente (programas, pastas, modelos, terminal, MCP).
+    if (userText.trim() === "/doctor") {
+      appendMessage(p.conversationId, { role: "user", content: p.text });
+      const reply = await doctorReport(settings);
       appendMessage(p.conversationId, { role: "assistant", content: reply });
       p.emit({ type: "delta", text: reply });
       p.emit({ type: "done" });

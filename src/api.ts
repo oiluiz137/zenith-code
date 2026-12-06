@@ -108,6 +108,11 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
   return json as T;
 }
 
+export interface DownloadJob { id: string; repo: string; file: string; name: string; received: number; total: number; speed: number; status: "running" | "done" | "error" | "canceled"; error?: string; startedAt: number }
+export interface ModelInspection { repo: string; file: string | null; files: { path: string; size: number }[]; fit: { ramGb: number; freeDiskGb: number }; installed: string[] }
+export interface McpServerStatus { name: string; kind: "stdio" | "http"; origin: "projeto" | "plugin"; tools: string[]; error?: string }
+export interface McpServerConfig { command?: string; args?: string[]; env?: Record<string, string>; url?: string; headers?: Record<string, string> }
+
 export const api = {
   bootstrap: () => call<Bootstrap>("GET", "/api/bootstrap"),
   conversations: () => call<Conversation[]>("GET", "/api/conversations"),
@@ -150,7 +155,8 @@ export const api = {
   gitInfo: (conversationId?: string) => call<GitInfoData>("GET", `/api/git/info${conversationId ? `?conversationId=${conversationId}` : ""}`),
   gitLog: (conversationId?: string) => call<{ hash: string; subject: string; author: string; when: string }[]>("GET", `/api/git/log${conversationId ? `?conversationId=${conversationId}` : ""}`),
   gitAction: (action: "init" | "branch" | "switch" | "commit" | "push" | "pr" | "suggest", body: Record<string, unknown>) => call<{ ok?: boolean; message: string }>("POST", `/api/git/${action}`, body),
-  termStart: (conversationId: string | null) => call<{ id: string; cwd: string }>("POST", "/api/term/start", { conversationId }),
+  termStart: (conversationId: string | null, cols = 100, rows = 28) => call<{ id: string; cwd: string; shell: string }>("POST", "/api/term/start", { conversationId, cols, rows }),
+  termResize: (id: string, cols: number, rows: number) => call<{ ok: boolean }>("POST", `/api/term/${id}/resize`, { cols, rows }),
   termOutput: (id: string, since: number) => call<{ text: string; next: number; alive: boolean; code: number | null }>("GET", `/api/term/${id}/output?since=${since}`),
   termInput: (id: string, text: string) => call<{ ok: boolean }>("POST", `/api/term/${id}/input`, { text }),
   termKill: (id: string) => call<{ ok: boolean }>("POST", `/api/term/${id}/kill`, {}),
@@ -177,7 +183,15 @@ export const api = {
   setFeedback: (messageId: string, value: "up" | "down" | null) => call<Record<string, string>>("POST", "/api/feedback", { messageId, value }),
   memory: () => call<{ content: string }>("GET", "/api/memory"),
   saveMemory: (content: string) => call<{ ok: boolean }>("PUT", "/api/memory", { content }),
-  mcp: () => call<{ name: string; tools: string[]; error?: string }[]>("GET", "/api/mcp"),
+  mcp: () => call<McpServerStatus[]>("GET", "/api/mcp"),
+  inspectModel: (source: string) => call<ModelInspection>("POST", "/api/model-downloads/inspect", { source }),
+  modelDownloads: () => call<DownloadJob[]>("GET", "/api/model-downloads"),
+  startModelDownload: (repo: string, file: string) => call<DownloadJob>("POST", "/api/model-downloads", { repo, file }),
+  cancelModelDownload: (id: string, discard = false) => call<{ ok: boolean }>("DELETE", `/api/model-downloads/${id}${discard ? "?discard=1" : ""}`),
+  mcpConfig: () => call<Record<string, McpServerConfig>>("GET", "/api/mcp/config"),
+  saveMcp: (name: string, cfg: McpServerConfig) => call<McpServerStatus[]>("PUT", `/api/mcp/${encodeURIComponent(name)}`, cfg),
+  deleteMcp: (name: string) => call<McpServerStatus[]>("DELETE", `/api/mcp/${encodeURIComponent(name)}`),
+  reloadMcp: () => call<McpServerStatus[]>("POST", "/api/mcp/reload", {}),
   files: (path = "", conversationId?: string) => call<{ workspace: string; entries: { name: string; dir: boolean; path: string }[] }>("GET", `/api/files?path=${encodeURIComponent(path)}${conversationId ? `&conversationId=${conversationId}` : ""}`),
   file: (path: string, conversationId?: string) => call<{ path: string; content: string; mtime?: number }>("GET", `/api/file?path=${encodeURIComponent(path)}${conversationId ? `&conversationId=${conversationId}` : ""}`),
   saveFile: (path: string, content: string, conversationId?: string, expectedMtime?: number) => call<{ ok: boolean; mtime: number }>("PUT", "/api/file", { path, content, conversationId, expectedMtime }),

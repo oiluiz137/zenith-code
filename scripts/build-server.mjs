@@ -9,7 +9,7 @@ await build({
   platform: "node",
   format: "esm",
   target: "node22",
-  external: ["node-llama-cpp"],
+  external: ["node-llama-cpp", "@lydell/node-pty"],
   banner: { js: "import { createRequire as __zenithRequire } from 'node:module'; const require = __zenithRequire(import.meta.url);" },
   logLevel: "warning",
 });

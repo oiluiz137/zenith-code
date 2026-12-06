@@ -40,7 +40,7 @@ New-Item -ItemType Directory -Force $appDir | Out-Null
 Copy-Item electron, dist, dist-server, skills, prompts -Destination $appDir -Recurse
 Copy-Item LICENSE, README.md -Destination $stage
 @{ name = "zenith-code"; productName = "Zenith Code"; version = $Version; private = $true; type = "module"; main = "electron/main.mjs";
-   dependencies = @{ "node-llama-cpp" = $pkg.dependencies.'node-llama-cpp' } } | ConvertTo-Json | Set-Content "$appDir\package.json" -Encoding ascii
+   dependencies = @{ "node-llama-cpp" = $pkg.dependencies.'node-llama-cpp'; "@lydell/node-pty" = $pkg.dependencies.'@lydell/node-pty' } } | ConvertTo-Json | Set-Content "$appDir\package.json" -Encoding ascii
 
 Write-Output "4/7 Instalando o motor do modelo local (node-llama-cpp)"
 Push-Location $appDir

@@ -19,14 +19,17 @@
     "format": "prettier --write \"{server,src,electron,scripts}/**/*.{ts,tsx,mjs,cjs,css}\"",
     "format:check": "prettier --check \"{server,src,electron,scripts}/**/*.{ts,tsx,mjs,cjs,css}\"",
     "check": "npm run typecheck && npm run lint && npm test",
-    "test": "tsx --test server/tests/core.test.ts"
+    "test": "tsx --test server/tests/core.test.ts server/tests/io.test.ts server/tests/downloads.test.ts"
   },
   "dependencies": {
+    "@lydell/node-pty": "^1.2.0-beta.18",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "dompurify": "^3.1.6",
     "katex": "0.16.11",
     "marked": "^14.1.2",
     "monaco-editor": "^0.58.0",
-    "node-llama-cpp": "3.8.1",
+    "node-llama-cpp": "^3.22.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "unpdf": "^2.2.3"

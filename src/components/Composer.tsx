@@ -121,6 +121,7 @@ export function Composer(p: Props) {
     { name: "memory", description: "Mostra a memória persistente" },
     { name: "skills", description: "Lista as skills disponíveis" },
     { name: "agents", description: "Lista os subagentes disponíveis" },
+    { name: "doctor", description: "Diagnostica o ambiente (terminal, git, modelos, MCP)" },
     { name: "permissions", description: "Mostra as regras de permissão" },
   ];
   const suggestions = slash === null ? [] : [...builtins, ...(p.skills ?? [])].filter((s) => s.name.toLowerCase().includes(slash)).slice(0, 7);

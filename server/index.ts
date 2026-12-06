@@ -13,7 +13,7 @@ import {
 } from "./store.ts";
 import { lineDiff, toHunks, revertHunks } from "./diff.ts";
 import { findDefinitions } from "./symbols.ts";
-import { startTerminal, readTerminal, writeTerminal, killTerminal, killAllTerminals } from "./terminal.ts";
+import { startTerminal, readTerminal, writeTerminal, resizeTerminal, listTerminals, killTerminal, killAllTerminals } from "./terminal.ts";
 import { runTurn, memoryPath, memoryText, jailbreakText, contextReport } from "./agent.ts";
 import { conversationFolder } from "./store.ts";
 import { listModels, getModelTiers, streamChat } from "./providers.ts";
@@ -22,8 +22,9 @@ import { resolvePermission, type Decision } from "./permissions.ts";
 import { resolveInside, runCommand } from "./tools.ts";
 import fsSync from "node:fs";
 import { listHooks } from "./hooks.ts";
-import { runtimeInfo } from "./native.ts";
-import { ensureServers, mcpStatus } from "./mcp.ts";
+import { runtimeInfo, listLocalModels } from "./native.ts";
+import { parseModelSource, listGguf, machineFit, listDownloads, startDownload, cancelDownload, clearFinished } from "./downloads.ts";
+import { ensureServers, reloadServers, mcpStatus, mcpConfigForUi, mergeMasked, saveProjectServer, deleteProjectServer, readProjectConfig, type ServerConfig } from "./mcp.ts";
 import { pickFolder, gitStatus, gitDiff, startJob, listJobs, stopJob } from "./workspace.ts";
 import { protectSecret, revealSecret } from "./secrets.ts";
 import { startBatch, getBatch, listBatches } from "./batch.ts";
@@ -209,6 +210,33 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (method === "POST" && process.platform === "win32") spawn("explorer.exe", [MODELS_DIR], { detached: true, stdio: "ignore" }).unref();
     return send(res, 200, { path: MODELS_DIR });
   }
+
+  // Download de modelos GGUF do Hugging Face: inspecionar repositório, iniciar, acompanhar e cancelar.
+  if (method === "POST" && p === "/api/model-downloads/inspect") {
+    try {
+      const src = parseModelSource(String((await readBody(req)).source ?? ""));
+      return send(res, 200, { repo: src.repo, file: src.file ?? null, files: await listGguf(src.repo), fit: machineFit(), installed: listLocalModels() });
+    } catch (e) {
+      return send(res, 400, { error: (e as Error).message });
+    }
+  }
+  if (p === "/api/model-downloads") {
+    if (method === "GET") return send(res, 200, listDownloads());
+    if (method === "POST") {
+      try {
+        const body = await readBody(req);
+        return send(res, 201, startDownload(String(body.repo ?? ""), String(body.file ?? "")));
+      } catch (e) {
+        return send(res, 400, { error: (e as Error).message });
+      }
+    }
+    if (method === "DELETE") {
+      clearFinished();
+      return send(res, 200, listDownloads());
+    }
+  }
+  const dlMatch = /^\/api\/model-downloads\/([^/]+)$/.exec(p);
+  if (dlMatch && method === "DELETE") return send(res, 200, { ok: cancelDownload(dlMatch[1], url.searchParams.get("discard") === "1") });
 
   if (p === "/api/skills-disabled") {
     if (method === "GET") return send(res, 200, getKv<string[]>("disabledSkills", []));
@@ -503,9 +531,36 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   const jobStop = /^\/api\/jobs\/([^/]+)\/stop$/.exec(p);
   if (jobStop && method === "POST") return send(res, 200, { ok: stopJob(jobStop[1]) });
 
+  // Servidores MCP: estado das conexões + configuração do projeto (cabeçalhos e variáveis aparecem mascarados).
   if (method === "GET" && p === "/api/mcp") {
-    await ensureServers(getSettings().workspace);
+    const ws = getSettings().workspace;
+    await ensureServers(ws);
     return send(res, 200, mcpStatus());
+  }
+  if (method === "GET" && p === "/api/mcp/config") return send(res, 200, mcpConfigForUi(getSettings().workspace, MASK));
+  if (method === "POST" && p === "/api/mcp/reload") {
+    await reloadServers(getSettings().workspace);
+    return send(res, 200, mcpStatus());
+  }
+  const mcpMatch = /^\/api\/mcp\/([^/]+)$/.exec(p);
+  if (mcpMatch && mcpMatch[1] !== "config" && mcpMatch[1] !== "reload") {
+    const name = decodeURIComponent(mcpMatch[1]);
+    const ws = getSettings().workspace;
+    if (method === "PUT") {
+      try {
+        const body = (await readBody(req)) as ServerConfig;
+        saveProjectServer(ws, name, mergeMasked(readProjectConfig(ws)[name], body, MASK));
+        await reloadServers(ws);
+        return send(res, 200, mcpStatus());
+      } catch (e) {
+        return send(res, 400, { error: (e as Error).message });
+      }
+    }
+    if (method === "DELETE") {
+      if (!deleteProjectServer(ws, name)) return send(res, 404, { error: "Servidor não encontrado no projeto." });
+      await reloadServers(ws);
+      return send(res, 200, mcpStatus());
+    }
   }
 
   // Arquivos da pasta de trabalho da conversa (ou a pasta padrão): listar, ler, gravar e achar definições.
@@ -652,12 +707,13 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     const cwd = (conv ? conversationFolder(conv) : null) ?? getSettings().workspace;
     if (!fsSync.existsSync(cwd)) return send(res, 400, { error: `Pasta não existe: ${cwd}` });
     try {
-      return send(res, 200, { ...startTerminal(cwd), cwd });
+      return send(res, 200, { ...(await startTerminal(cwd, Number(body.cols) || 100, Number(body.rows) || 28)), cwd });
     } catch (e) {
       return send(res, 429, { error: (e as Error).message });
     }
   }
-  const termMatch = /^\/api\/term\/([^/]+)\/(output|input|kill)$/.exec(p);
+  if (method === "GET" && p === "/api/term") return send(res, 200, listTerminals());
+  const termMatch = /^\/api\/term\/([^/]+)\/(output|input|kill|resize)$/.exec(p);
   if (termMatch) {
     const [, id, action] = termMatch;
     if (action === "output" && method === "GET") {
@@ -667,6 +723,10 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (action === "input" && method === "POST") {
       const body = await readBody(req);
       return writeTerminal(id, String(body.text ?? "")) ? send(res, 200, { ok: true }) : send(res, 409, { error: "O terminal já foi encerrado." });
+    }
+    if (action === "resize" && method === "POST") {
+      const body = await readBody(req);
+      return send(res, 200, { ok: resizeTerminal(id, Number(body.cols), Number(body.rows)) });
     }
     if (action === "kill" && method === "POST") return send(res, 200, { ok: killTerminal(id) });
   }

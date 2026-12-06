@@ -4,6 +4,8 @@ import { api } from "../api";
 import { Icon, type IconName } from "./Icons";
 import { MODE_LABELS } from "./Composer";
 import { PluginsPanel } from "./PluginsPanel";
+import { McpPanel } from "./McpPanel";
+import { ModelDownloads } from "./ModelDownloads";
 
 export type Tab = "geral" | "modelos" | "agente" | "memoria" | "skills" | "plugins" | "mcp" | "web" | "aparencia" | "idioma" | "atalhos" | "voz" | "dados" | "sobre";
 
@@ -198,6 +200,7 @@ export function SettingsModal({ settings, skills, hooks, theme, onTheme, onSaved
                   <button className="btn sm" onClick={() => api.modelsDir(true)}>Abrir</button>
                 </div>
               </div>
+              <ModelDownloads />
               <div className="row-list">
                 {draft.providers.map((p) => (
                   <div key={p.id} className="provider-row">
@@ -238,7 +241,7 @@ export function SettingsModal({ settings, skills, hooks, theme, onTheme, onSaved
                 </label>
                 <label className="field"><span>Janela de contexto dos modelos de nuvem (tokens)</span>
                   <input type="number" min={4096} max={2000000} step={1024} value={draft.contextWindow} onChange={(e) => setDraft({ ...draft, contextWindow: Number(e.target.value) })} />
-                  <small>Usada na barra de contexto e para decidir quando compactar. O modelo local usa a janela do próprio servidor (8192).</small>
+                  <small>Usada na barra de contexto e para decidir quando compactar. O modelo local calcula a sua conforme o modelo e a memória livre (entre 4096 e 32768).</small>
                 </label>
                 <label className="field"><span>Temperatura · {draft.temperature.toFixed(2)}</span>
                   <input type="range" min={0} max={2} step={0.05} value={draft.temperature} onChange={(e) => setDraft({ ...draft, temperature: Number(e.target.value) })} />
@@ -360,30 +363,14 @@ export function SettingsModal({ settings, skills, hooks, theme, onTheme, onSaved
                 </div>
                 <div className="card">
                   <h3><span><Icon name="plug" size={16} /> Servidores MCP</span><span className="tag ok">{mcp?.length ?? 0} configurados</span></h3>
-                  <p>Para instalar, adicione o servidor em <code>.zenith/mcp.json</code> na pasta de trabalho.</p>
+                  <p>Servidores locais (comando) ou remotos (URL), configurados na própria tela.</p>
                   <div className="actions"><button className="btn sm" onClick={() => setTab("mcp")}>Ver servidores</button></div>
                 </div>
               </div>
             </>
           )}
 
-          {tab === "mcp" && (
-            <>
-              <p className="lead">Servidores MCP dão ferramentas extras ao agente. Configure em <code>.zenith/mcp.json</code> na pasta de trabalho.</p>
-              {mcp === null && <p className="hint">Carregando…</p>}
-              {mcp?.length === 0 && <pre className="code-sample">{`{\n  "servers": {\n    "meu-servidor": { "command": "node", "args": ["servidor.js"] }\n  }\n}`}</pre>}
-              {mcp && mcp.length > 0 && (
-                <div className="row-list">
-                  {mcp.map((s) => (
-                    <div key={s.name}>
-                      <span className={`dot ${s.error ? "err" : "ok"}`} />
-                      <div className="grow"><div className="row-title">{s.name}</div><small>{s.error ? s.error : `${s.tools.length} ferramenta(s): ${s.tools.slice(0, 6).join(", ")}${s.tools.length > 6 ? "…" : ""}`}</small></div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
+          {tab === "mcp" && <McpPanel />}
 
           {tab === "web" && (
             <label className="field"><span>Busca por SearXNG (opcional)</span>

@@ -458,3 +458,18 @@ test("contextBreakdown separa as categorias, reserva a compactação e fecha a c
   // Contagem exata usa o contador do modelo.
   assert.equal(contextBreakdown({ ...parts, messages: ["oi"] }, (s) => s.length, 10_000).exact, true);
 });
+test("Qwen4: lê chamada XML com tipos e gera prompt no formato do template", () => {
+  const raw = "<think>\nok\n</think>\nVou ler.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/a.ts\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</function>\n</tool_call>";
+  const out = parseOutput(raw);
+  assert.equal(out.toolCalls.length, 1);
+  assert.equal(out.toolCalls[0].name, "read_file");
+  assert.deepEqual(out.toolCalls[0].args, { path: "src/a.ts", limit: 50 });
+  assert.equal(out.content, "Vou ler.");
+  const prompt = buildPrompt(
+    [{ role: "user", content: "oi" }, { role: "assistant", content: "", toolCalls: [{ id: "1", name: "read_file", args: { path: "x" } }] }, { role: "tool", content: "dados" }] as never,
+    [], false, true,
+  );
+  assert.ok(prompt.includes("<|im_start|>tool\ndados\n<|im_end|>"));
+  assert.ok(prompt.includes("<function=read_file>\n<parameter=path>\nx\n</parameter>"));
+  assert.ok(prompt.endsWith("<|im_start|>assistant\n<think>\n"));
+});

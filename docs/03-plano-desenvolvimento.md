@@ -64,7 +64,7 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
 | 4 Armazenamento | parcial | SQLite local, chaves protegidas (DPAPI), exportar tudo | Configuração em 3 camadas, modo seguro, apagar tudo |
 | 5 Provedores | feito | Nativo, OpenAI-compatível, Anthropic, tentativas em 429/502/503 | — |
 | 6 Capacidades | parcial | Raciocínio ligado/desligado, contexto detalhado, compactação automática | Orçamento de raciocínio, esforço, edição de contexto |
-| 7 Modelos | feito | Lista por categoria de preço (OpenRouter), pasta de modelos | Download de modelos com progresso |
+| 7 Modelos | feito | Lista por categoria de preço (OpenRouter), pasta de modelos, **download de GGUF do Hugging Face com progresso, retomada e aviso de RAM/disco**, contexto local automático por modelo e memória | Remover modelo pelo app |
 | 8 Parâmetros | parcial | Contagem exata (modelo local), **estilo por conversa**, janela de contexto configurável | Presets |
 | 9 Chat e entrada | parcial | Markdown, anexos (texto, **PDF, DOCX, XLSX**), `/` comandos, **menções `@arquivo`** | Colar imagens, ditado, conversa falada, modo Vim |
 | 10 Conversas | feito | Busca, fixar, renomear, ramificar | Destaque na busca, arquivar |
@@ -75,14 +75,14 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
 | 15 Agente | feito | Loop de 15 passos, ferramentas, subagente | Suíte de avaliação, SDK público |
 | 16 Permissões | parcial | Quatro modos, "sempre permitir", hooks | Auditoria exportável, regras por projeto |
 | 17 Arquivos e checkpoints | parcial | Diff por trecho, aceitar/reverter, desfazer | Rewind de conversa, diretórios adicionais |
-| 18 Terminal | parcial | Terminal com sessão persistente, tarefas em segundo plano | PTY real, abas, sandbox, `/doctor` |
+| 18 Terminal | parcial | **Terminal com PTY real (ConPTY) e xterm.js**: cores, vim/top, Ctrl+C, redimensionamento, **abas**, tarefas em segundo plano, **`/doctor`** | Sandbox, link de arquivo clicável na saída |
 | 19 Editor e IDE | parcial | Monaco, abas, salvar, ir para a definição por padrões de texto | LSP real, extensões VS Code e JetBrains |
 | 20 Git | parcial | Ramos, commit com mensagem sugerida, push, PR (`gh`) | Worktrees, PR por menção em CI |
 | 21 Subagentes | parcial | **Subagentes em Markdown** (`.zenith/agents`), tela Subagentes, `/agents`, execução em paralelo, **lista de tarefas** (`update_tasks`) | Equipes com mensagens entre agentes, `/agents` interativo |
 | 22 Skills | feito | `SKILL.md`, editor, ligar/desligar | — |
 | 23 Plugins | parcial | **Plugins** (skills, subagentes, MCP) instalados de pasta ou Git, com relatório de verificação, ligar/desligar/remover | Marketplace, assinatura, extensões de desktop, complemento do Office |
 | 24 Hooks | parcial | PreToolUse, PostToolUse, SessionStart, Stop | Mais eventos, log de execução |
-| 25 MCP | parcial | Cliente stdio, instruções do servidor no contexto | HTTP/SSE, conectores, tela de servidores |
+| 25 MCP | parcial | Cliente **stdio e HTTP (Streamable HTTP, com reserva para SSE antigo)**, instruções do servidor no contexto, **tela de servidores** (adicionar, editar, remover, reconectar; segredos mascarados), conexão em paralelo | OAuth, conectores prontos, recursos e prompts MCP |
 | 26 Pesquisa | parcial | `/pesquisa` com relatório e fontes, 3 buscadores | Sessão proativa |
 | 27 Preview e dados | parcial | `analyze_csv`, gráficos em texto | Preview de app rodando, Python em sandbox, gráficos reais |
 | 28 Memória | parcial | `remember`, arquivo de memória, resumo da conversa | Usar conversas antigas, pausar memória, importar |
@@ -98,6 +98,8 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
 - **Barra de contexto detalhada** (mensagens, resultados de ferramentas, resumo, ferramentas do sistema, ferramentas MCP, instruções do sistema, skills, instruções dos servidores MCP, memória e projeto, reserva de compactação e espaço livre), para o modelo local e para a nuvem, e **compactação automática** ao entrar na reserva (12% do fim da janela).
 - Editor Monaco, busca por relevância no projeto, terminal com sessão persistente, bandeja e atalho global (da rodada anterior, também sem release).
 - ESLint, Prettier e CI no GitHub.
+- **Terminal de verdade** (PTY + xterm.js) com abas e `/doctor`; **MCP remoto por HTTP** com tela de servidores; **download de modelos** do Hugging Face com progresso.
+- **Modelo local**: `node-llama-cpp` 3.22.4; contexto calculado conforme o modelo e a memória (4096 a 32768); formato de ferramentas XML do Qwen4 (pelo template publicado; **não testado com o modelo real**, que não foi baixado por não caber nesta máquina).
 
 ### Limites conhecidos (declarados, não escondidos)
 
@@ -106,6 +108,10 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
 - A verificação de plugins é por padrões de texto: avisa, mas não prova segurança. Servidores MCP de plugins rodam programas no computador.
 - PDF escaneado não é lido (sem OCR). Fórmulas do XLSX mostram o valor guardado.
 - "Ir para a definição" usa padrões de texto, não um servidor de linguagem.
+- MCP remoto: só token em cabeçalho (sem OAuth); os valores ficam em texto no `.zenith/mcp.json` do projeto.
+- Terminal: o PTY vem do pacote `@lydell/node-pty` (binários prontos para Windows x64 neste ambiente); macOS e Linux não foram testados. Sem sandbox.
+- Download de modelos: só repositórios públicos do Hugging Face; testado contra um servidor local imitando a API, não com um download real de vários GB.
+- Modelos MoE grandes (ex.: Qwen4-35B-A3B, 33 GB em Q4) só cabem na RAM se houver memória suficiente: com 16 GB eles leem do disco e ficam muito lentos. Se o llama.cpp embutido reconhece a arquitetura `qwen4exp` ainda não foi verificado.
 
 ---
 ## Fase 0 — Fundação (passos 1–4)
