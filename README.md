@@ -54,7 +54,7 @@ Números contados no código desta versão (nada de desempenho de modelo foi med
 | Testes automatizados | **60 testes** em 5 arquivos (cerca de 1 mil linhas), rodando com `npm run check` junto de `tsc` e ESLint |
 | Ferramentas nativas do agente | 14 |
 | Skills incluídas | 48 (as de terceiros mantêm a licença original) |
-| Instalador do Windows | cerca de 330 MB (inclui o motor do modelo local) |
+| Instalador do Windows | cerca de 570 MB na 1.0.4 (inclui o motor do modelo local; era ~330 MB na 1.0.3) |
 | Versões publicadas | 1.0.0 a 1.0.4 |
 | Dependências de execução | 11 |
 
