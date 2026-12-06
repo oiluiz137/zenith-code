@@ -121,6 +121,8 @@ export function Composer(p: Props) {
     { name: "memory", description: "Mostra a memória persistente" },
     { name: "skills", description: "Lista as skills disponíveis" },
     { name: "agents", description: "Lista os subagentes disponíveis" },
+    { name: "proativo", description: "Liga o modo proativo nesta conversa (metas, conferência, continua até ficar bom)" },
+    { name: "direto", description: "Desliga o modo proativo nesta conversa (responde direto)" },
     { name: "doctor", description: "Diagnostica o ambiente (terminal, git, modelos, MCP)" },
     { name: "permissions", description: "Mostra as regras de permissão" },
   ];

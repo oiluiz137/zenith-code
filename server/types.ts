@@ -61,12 +61,18 @@ export interface Settings {
   contextWindow: number;
   /** Resume a conversa sozinho quando o contexto entra na reserva de compactação. */
   autoCompact: boolean;
+  /** Modo proativo: o agente continua trabalhando até o resultado passar na conferência (ligado por padrão). */
+  proactive: boolean;
+  proactiveLevel: "leve" | "normal" | "intensa";
+  /** Rodadas extras de correção e conferência por pedido. */
+  proactiveRounds: number;
 }
 
 export interface Conversation {
   id: string;
   title: string;
   pinned: boolean;
+  archived?: boolean;
   projectId?: string | null;
   kind?: "chat" | "cowork" | "code";
   folder?: string | null;

@@ -108,6 +108,16 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
   return json as T;
 }
 
+export interface StrataStatus {
+  enabled: boolean;
+  baseUrl: string;
+  hardware: { gpus: string[]; ramGb: number; vramGb: number; freeDiskGb: number; platform: string; arch: string };
+  diagnosis: { support: "compativel" | "experimental" | "nao_compativel"; gpu: string | null; reason: string };
+  fit: { label: string; needGb: number; fit: "cabe" | "apertado" | "nao_cabe"; where: "GPU" | "RAM"; note: string }[];
+  fitSource: { updated: string; source: string };
+  probe: { reachable: boolean; models: string[]; error?: string };
+  install: string;
+}
 export interface DownloadJob { id: string; repo: string; file: string; name: string; received: number; total: number; speed: number; status: "running" | "done" | "error" | "canceled"; error?: string; startedAt: number }
 export interface ModelInspection { repo: string; file: string | null; files: { path: string; size: number }[]; fit: { ramGb: number; freeDiskGb: number }; installed: string[] }
 export interface McpServerStatus { name: string; kind: "stdio" | "http"; origin: "projeto" | "plugin"; tools: string[]; error?: string }
@@ -136,7 +146,7 @@ export const api = {
   getConversation: (id: string) => call<{ conversation: Conversation; messages: StoredMessage[] }>("GET", `/api/conversations/${id}`),
   extractDocument: (name: string, data: string) => call<{ text: string }>("POST", "/api/extract", { name, data }),
   mentionSearch: (q: string, conversationId?: string) => call<string[]>("GET", `/api/mention-search?q=${encodeURIComponent(q)}${conversationId ? `&conversationId=${conversationId}` : ""}`),
-  updateConversation: (id: string, patch: { title?: string; pinned?: boolean; projectId?: string | null; folder?: string | null; style?: string | null }) => call<Conversation>("PATCH", `/api/conversations/${id}`, patch),
+  updateConversation: (id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; projectId?: string | null; folder?: string | null; style?: string | null }) => call<Conversation>("PATCH", `/api/conversations/${id}`, patch),
   deleteConversation: (id: string) => call<{ ok: boolean }>("DELETE", `/api/conversations/${id}`),
   plugins: () => call<PluginInfo[]>("GET", "/api/plugins"),
   inspectPlugin: (source: string) => call<PluginInspection>("POST", "/api/plugins/inspect", { source }),
@@ -185,6 +195,10 @@ export const api = {
   saveMemory: (content: string) => call<{ ok: boolean }>("PUT", "/api/memory", { content }),
   mcp: () => call<McpServerStatus[]>("GET", "/api/mcp"),
   inspectModel: (source: string) => call<ModelInspection>("POST", "/api/model-downloads/inspect", { source }),
+  strata: () => call<StrataStatus>("GET", "/api/strata"),
+  setStrata: (enabled: boolean, baseUrl?: string) => call<{ ok: boolean }>("POST", "/api/strata", { enabled, baseUrl }),
+  localModels: () => call<{ name: string; size: number; loaded: boolean }[]>("GET", "/api/local-models"),
+  removeLocalModel: (name: string) => call<{ ok: boolean }>("DELETE", `/api/local-models/${encodeURIComponent(name)}`),
   modelDownloads: () => call<DownloadJob[]>("GET", "/api/model-downloads"),
   startModelDownload: (repo: string, file: string) => call<DownloadJob>("POST", "/api/model-downloads", { repo, file }),
   cancelModelDownload: (id: string, discard = false) => call<{ ok: boolean }>("DELETE", `/api/model-downloads/${id}${discard ? "?discard=1" : ""}`),

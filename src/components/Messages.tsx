@@ -163,11 +163,42 @@ function SpeakButton({ text }: { text: string }) {
 }
 
 /** Linha recolhida com as ferramentas usadas; abre para mostrar cada chamada e o resultado. */
-function ToolGroup({ calls, results }: { calls: { id: string; name: string; args: Record<string, unknown>; status?: LiveTool["status"]; output?: string }[]; results?: Record<string, string> }) {
+type GoalItem = { content: string; status: "pending" | "in_progress" | "completed" };
+
+/** Metas em ordem cronológica, um círculo por meta: vazio (a fazer), girando (em andamento) e marcado (concluída). */
+function GoalList({ goals }: { goals: GoalItem[] }) {
+  const done = goals.filter((g) => g.status === "completed").length;
+  return (
+    <div className="goal-list" aria-label="Metas do agente">
+      <div className="goal-head">Metas · {done} de {goals.length}</div>
+      {goals.map((g, i) => (
+        <div key={i} className={`goal ${g.status}`}>
+          <span className="goal-dot" aria-hidden="true">{g.status === "completed" ? "✓" : ""}</span>
+          <span className="goal-text">{g.content}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function goalsFrom(calls: { name: string; args: Record<string, unknown> }[]): GoalItem[] {
+  const last = [...calls].reverse().find((c) => c.name === "update_tasks" && Array.isArray(c.args.tasks));
+  if (!last) return [];
+  return (last.args.tasks as { content?: unknown; status?: unknown }[])
+    .map((t) => ({ content: String(t?.content ?? ""), status: (["pending", "in_progress", "completed"].includes(String(t?.status)) ? t.status : "pending") as GoalItem["status"] }))
+    .filter((t) => t.content);
+}
+
+function ToolGroup({ calls: allCalls, results }: { calls: { id: string; name: string; args: Record<string, unknown>; status?: LiveTool["status"]; output?: string }[]; results?: Record<string, string> }) {
   const [open, setOpen] = useState(false);
+  const goals = goalsFrom(allCalls);
+  const calls = allCalls.filter((c) => c.name !== "update_tasks");
+  if (!calls.length) return goals.length ? <GoalList goals={goals} /> : null;
   const running = calls.some((c) => c.status === "running");
   const failed = calls.some((c) => c.status === "error");
   return (
+    <>
+    {goals.length > 0 && <GoalList goals={goals} />}
     <div className={`tool-group ${open ? "open" : ""}`}>
       <button className="tool-summary" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
         {running && <span className="spinner" />}
@@ -192,6 +223,7 @@ function ToolGroup({ calls, results }: { calls: { id: string; name: string; args
         </div>
       )}
     </div>
+    </>
   );
 }
 

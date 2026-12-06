@@ -310,6 +310,12 @@ export default function App() {
     await refreshConversations();
   }
 
+  async function toggleArchive(c: Conversation) {
+    await api.updateConversation(c.id, { archived: !c.archived });
+    if (!c.archived && activeId === c.id) setActiveId(null);
+    await refreshConversations();
+  }
+
   async function renameConversation(c: Conversation) {
     const title = await askText({ title: "Renomear conversa", label: "Novo título", initial: c.title, confirm: "Renomear" });
     if (!title || !title.trim()) return;
@@ -562,6 +568,7 @@ export default function App() {
         }}
         onRename={renameConversation}
         onPin={togglePin}
+        onArchive={toggleArchive}
         onDelete={deleteConversation}
         onSettings={() => openSettings()}
         onCollapse={() => setCollapsed(true)}

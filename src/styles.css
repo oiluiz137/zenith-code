@@ -246,6 +246,14 @@ kbd { font-family: var(--font); font-size: 12px; color: var(--muted); border: 1p
 @keyframes bounce { 0%, 80%, 100% { opacity: .25; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-3px); } }
 
 .tool-group { display: flex; flex-direction: column; gap: 6px; }
+.goal-list { display: flex; flex-direction: column; gap: 7px; margin: 4px 0 10px; padding: 10px 12px; border: 1px solid var(--border, #2a2f3a); border-radius: 10px; }
+.goal-head { font-size: 12px; color: var(--muted); }
+.goal { display: flex; align-items: flex-start; gap: 9px; font-size: 14px; }
+.goal-dot { flex: none; width: 16px; height: 16px; margin-top: 2px; border-radius: 50%; border: 1.5px solid var(--muted); box-sizing: border-box; display: grid; place-items: center; font-size: 10px; line-height: 1; color: #fff; }
+.goal.completed .goal-dot { background: var(--accent, #4f8cff); border-color: var(--accent, #4f8cff); }
+.goal.completed .goal-text { color: var(--muted); text-decoration: line-through; }
+.goal.in_progress .goal-dot { border-color: var(--accent, #4f8cff); border-top-color: transparent; animation: spin 0.9s linear infinite; }
+.goal.in_progress .goal-text { font-weight: 600; }
 .tool-summary { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; color: var(--muted); font-size: 14.5px; padding: 2px 0; }
 .tool-summary:hover { color: var(--ink); }
 .tool-fail { color: var(--danger); font-size: 13px; }

@@ -55,6 +55,43 @@ export function listLocalModels(): string[] {
   return fs.readdirSync(MODELS_DIR).filter((f) => f.toLowerCase().endsWith(".gguf")).sort();
 }
 
+/** GPUs vistas pelo motor local e memória de vídeo (vazio quando só há CPU). */
+export async function gpuInfo(): Promise<{ type: string | false; names: string[]; vramBytes: number }> {
+  const llama = await getRuntime();
+  if (!llama.gpu) return { type: false, names: [], vramBytes: 0 };
+  const names = await llama.getGpuDeviceNames().catch(() => [] as string[]);
+  const vram = await llama.getVramState().catch(() => null);
+  return { type: llama.gpu, names, vramBytes: vram?.total ?? 0 };
+}
+
+/** Modelos instalados com tamanho e se estão carregados na memória agora. */
+export function listLocalModelsDetailed(): { name: string; size: number; loaded: boolean }[] {
+  return listLocalModels().map((name) => {
+    const full = path.join(MODELS_DIR, name);
+    let size = 0;
+    try { size = fs.statSync(full).size; } catch { /* arquivo sumiu */ }
+    return { name, size, loaded: !!loaded && loaded.path === full };
+  });
+}
+
+/** Apaga um .gguf de models/ (só o nome do arquivo, nunca um caminho); descarrega antes se estiver em uso. */
+export async function removeLocalModel(file: string): Promise<{ ok: boolean; error?: string }> {
+  if (!file || file !== path.basename(file) || !file.toLowerCase().endsWith(".gguf")) return { ok: false, error: "Nome de modelo inválido." };
+  const full = path.join(MODELS_DIR, file);
+  if (!fs.existsSync(full)) return { ok: false, error: "Modelo não encontrado." };
+  if (loaded && loaded.path === full) {
+    await loaded.context.dispose();
+    await loaded.model.dispose();
+    loaded = null;
+  }
+  try {
+    fs.unlinkSync(full);
+  } catch (e) {
+    return { ok: false, error: `Não foi possível apagar: ${(e as Error).message}` };
+  }
+  return { ok: true };
+}
+
 export interface RuntimeInfo {
   gpu: string | false;
   model: string | null;

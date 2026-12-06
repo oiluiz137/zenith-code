@@ -20,6 +20,7 @@ interface Props {
   onNav: (a: NavAction) => void;
   onRename: (c: Conversation) => void;
   onPin: (c: Conversation) => void;
+  onArchive: (c: Conversation) => void;
   onDelete: (id: string) => void;
   onSettings: () => void;
   onCollapse: () => void;
@@ -62,9 +63,12 @@ export function Sidebar(p: Props) {
   }, [profileOpen]);
 
   // Conversas vazias (sem nenhuma mensagem) ficam ocultas, exceto a que está aberta.
-  const visible = p.conversations.filter((c) => (c.messageCount ?? 1) > 0 || c.id === p.activeId);
+  const visibleAll = p.conversations.filter((c) => (c.messageCount ?? 1) > 0 || c.id === p.activeId);
+  const archived = visibleAll.filter((c) => c.archived && c.id !== p.activeId);
+  const visible = visibleAll.filter((c) => !c.archived || c.id === p.activeId);
   const chatList = visible.filter((c) => (c.kind ?? "chat") !== "code");
   const codeList = visible.filter((c) => c.kind === "code");
+  const archivedScoped = archived.filter((c) => (p.mode === "code") === (c.kind === "code"));
 
   const nav: { label: string; icon: IconName; action: NavAction }[] = [
     { label: p.mode === "chat" ? "Nova conversa" : "Nova sessão", icon: "plus", action: "new" },
@@ -86,6 +90,7 @@ export function Sidebar(p: Props) {
     p.mode === "chat"
       ? ([["Fixados", chatList.filter((c) => c.pinned)], ["Recentes", chatList.filter((c) => !c.pinned)]] as [string, Conversation[]][]).filter(([, v]) => v.length > 0)
       : byFolder(codeList);
+  if (archivedScoped.length > 0) groups.push([`Arquivadas (${archivedScoped.length})`, archivedScoped]);
   const scopedCount = p.mode === "chat" ? chatList.length : codeList.length;
 
   return (
@@ -112,7 +117,8 @@ export function Sidebar(p: Props) {
 
       <div className="sb-list">
         {groups.map(([label, items]) => {
-          const isClosed = closed[label];
+          const isArchive = label.startsWith("Arquivadas");
+          const isClosed = isArchive ? closed[label] !== false : closed[label];
           return (
             <div key={label} className="sb-group">
               <button className="sb-section" onClick={() => setClosed({ ...closed, [label]: !isClosed })} aria-expanded={!isClosed}>
@@ -174,6 +180,7 @@ function ConvRow({ c, active, p }: { c: Conversation; active: boolean; p: Props 
         <div className="menu conv-menu">
           <button onClick={() => { setMenu(false); p.onPin(c); }}><Icon name="pin" size={15} /> {c.pinned ? "Desafixar" : "Fixar"}</button>
           <button onClick={() => { setMenu(false); p.onRename(c); }}><Icon name="pencil" size={15} /> Renomear</button>
+          <button onClick={() => { setMenu(false); p.onArchive(c); }}><Icon name="folder" size={15} /> {c.archived ? "Desarquivar" : "Arquivar"}</button>
           <div className="sep" />
           <button className="danger" onClick={() => { setMenu(false); p.onDelete(c.id); }}><Icon name="trash" size={15} /> Excluir</button>
         </div>

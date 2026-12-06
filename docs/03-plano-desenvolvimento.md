@@ -23,15 +23,17 @@ O plano original previa Ollama, monorepo pnpm, Tailwind e Radix, node-pty, sqlit
 | Linguagem | **TypeScript** em todo o projeto | igual | — |
 | UI | **React 18 + Vite 5**, CSS próprio | React + Tailwind + Radix | Menos dependências; temas e tokens em um só `styles.css` |
 | Editor | **Monaco 0.58** com workers locais | igual | — |
-| Terminal | Processo de shell por sessão com polling de 400 ms, **sem PTY** | xterm.js + node-pty | node-pty exige compilação nativa no instalador; fica como pendência |
+| Terminal | **PTY real** (`@lydell/node-pty`, ConPTY no Windows) + **xterm.js 6**, abas, polling de 120 ms | xterm.js + node-pty | Usei o fork `@lydell/node-pty`, que traz binários prontos (N-API) e dispensa compilar no instalador; só Windows x64 testado |
 | Persistência | **`node:sqlite`** (embutido no Node 24) | better-sqlite3 + FTS5 | Zero dependência nativa |
 | Busca no projeto | **BM25** local sobre trechos de arquivos | sqlite-vec (embeddings) | Funciona sem modelo; embeddings continuam pendentes |
-| Modelos locais | **node-llama-cpp 3.8** (GGUF direto, dentro do app) | Ollama, llama.cpp server, LM Studio | O usuário não precisa instalar nada além do `.gguf` |
+| Modelos locais | **node-llama-cpp 3.22** (GGUF direto, dentro do app), contexto automático por modelo e memória, download do Hugging Face pelo app | Ollama, llama.cpp server, LM Studio | O usuário não precisa instalar nada além do `.gguf`; arquiteturas novas dependem do llama.cpp embutido |
+| Modo Strata (planejado) | **Integração** com o motor externo Strata (MIT) por API HTTP e CLI, sem embutir o motor | Não previsto | O motor é C++ com binários por placa e tabelas de dezenas de GB; embutir não cabe no instalador. Só vale em NVIDIA, AMD, Apple e poucas outras placas (ver passo 7B) |
+| MCP | Cliente próprio: **stdio e HTTP** (Streamable HTTP, com reserva para SSE antigo) | SDK oficial, conectores | Sem dependência extra; OAuth e conectores prontos pendentes |
 | Modelos de nuvem | OpenRouter, OpenAI, Anthropic e compatíveis | igual | — |
 | Documentos | **PDF** (unpdf/pdf.js), **DOCX** e **XLSX** (leitor de ZIP próprio) | OCR e extração ampla | Sem OCR: PDF escaneado é recusado com mensagem clara |
 | Voz | **não implementada** | whisper.cpp | Pendente |
 | Contratos | Validação manual nos limites HTTP | Zod | Pendente |
-| Testes | **`node:test`** via tsx (**31 testes**) | Vitest + Playwright | Sem E2E automatizado; interface verificada à mão no navegador do app |
+| Testes | **`node:test`** via tsx (**60 testes** em 5 arquivos: núcleo, MCP/terminal, downloads, modo proativo e Modo Strata, com servidores locais de teste) | Vitest + Playwright | Sem E2E automatizado; interface verificada à mão no navegador do app |
 | Qualidade | **ESLint 9** (typescript-eslint, react-hooks) e Prettier configurados; `npm run check` | ESLint + Prettier | Prettier ainda não foi aplicado em todo o código (`format:check` falharia) |
 | CI | **GitHub Actions** (`.github/workflows/ci.yml`: tsc, ESLint, testes, builds) em Windows | CI multiplataforma | Ainda não rodou no GitHub; só Windows |
 | Empacotamento | **Instalador próprio** em C# (ZIP anexado ao `.exe`, por usuário, com desinstalador) | electron-builder (NSIS, MSIX, DMG, AppImage) | Só Windows |
@@ -43,7 +45,8 @@ Estrutura real:
 zenith code/
   electron/      janela, bandeja, atalho global, preload
   server/        núcleo: agente, provedores, ferramentas, permissões, MCP, hooks,
-                 skills, subagentes, plugins, documentos, menções, Git, pesquisa
+                 skills, subagentes, plugins, documentos, menções, Git, pesquisa,
+                 terminal (PTY), downloads de modelos, /doctor, testes em tests/
   src/           interface React (chat, editor, terminal, painéis, configurações)
   skills/        skills que vêm com o app
   prompts/       prompt "jailbreak" (opcional, ligado nas configurações)
@@ -65,6 +68,7 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
 | 5 Provedores | feito | Nativo, OpenAI-compatível, Anthropic, tentativas em 429/502/503 | — |
 | 6 Capacidades | parcial | Raciocínio ligado/desligado, contexto detalhado, compactação automática | Orçamento de raciocínio, esforço, edição de contexto |
 | 7 Modelos | feito | Lista por categoria de preço (OpenRouter), pasta de modelos, **download de GGUF do Hugging Face com progresso, retomada e aviso de RAM/disco**, contexto local automático por modelo e memória | Remover modelo pelo app |
+| 7B Modo Strata (extensão) | **não iniciado** (planejado em 2026-12-06) | Base pronta: provedor OpenAI-compatível, `machineFit`, `/doctor`, download de modelos, contexto automático | Aba nas configurações, diagnóstico de hardware, conselheiro "o que cabe", conexão e teste do servidor Strata, controle com confirmação, perfil de memória do motor embutido (ver passo 7B) |
 | 8 Parâmetros | parcial | Contagem exata (modelo local), **estilo por conversa**, janela de contexto configurável | Presets |
 | 9 Chat e entrada | parcial | Markdown, anexos (texto, **PDF, DOCX, XLSX**), `/` comandos, **menções `@arquivo`** | Colar imagens, ditado, conversa falada, modo Vim |
 | 10 Conversas | feito | Busca, fixar, renomear, ramificar | Destaque na busca, arquivar |
@@ -72,6 +76,7 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
 | 12 Projetos | feito | Pasta, instruções, arquivos de referência | — |
 | 13 Conhecimento | parcial | BM25, leitura de PDF/DOCX/XLSX com marcação de página | Embeddings, OCR, citações clicáveis por página, reuniões |
 | 14 Artefatos | parcial | HTML e SVG, edição ao vivo, versões | React, Mermaid, ponte para o modelo, publicar |
+| 15B Modo Proativo (extensão) | **não iniciado** (planejado em 2026-12-06; **ligado por padrão** quando existir) | Base pronta: loop de 15 passos, `update_tasks` com lista no painel Tarefas, `delegate_task`, subagente revisor, hooks | Orquestrador do ciclo (planejar, executar, conferir, avaliar, continuar), detector de resposta vazia, verificadores, orçamento, intensidade, `/proativo` e `/direto` (ver passo 15B). Hoje o loop para quando a resposta vem sem ferramenta |
 | 15 Agente | feito | Loop de 15 passos, ferramentas, subagente | Suíte de avaliação, SDK público |
 | 16 Permissões | parcial | Quatro modos, "sempre permitir", hooks | Auditoria exportável, regras por projeto |
 | 17 Arquivos e checkpoints | parcial | Diff por trecho, aceitar/reverter, desfazer | Rewind de conversa, diretórios adicionais |
@@ -96,7 +101,7 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
 - **Subagentes em Markdown**, tela Subagentes, comando `/agents`, vários subagentes ao mesmo tempo, ferramenta `update_tasks` com lista visível no painel Tarefas.
 - **Plugins instaláveis** com verificação estática antes da instalação.
 - **Barra de contexto detalhada** (mensagens, resultados de ferramentas, resumo, ferramentas do sistema, ferramentas MCP, instruções do sistema, skills, instruções dos servidores MCP, memória e projeto, reserva de compactação e espaço livre), para o modelo local e para a nuvem, e **compactação automática** ao entrar na reserva (12% do fim da janela).
-- Editor Monaco, busca por relevância no projeto, terminal com sessão persistente, bandeja e atalho global (da rodada anterior, também sem release).
+- Editor Monaco, busca por relevância no projeto, bandeja e atalho global (da rodada anterior, também sem release).
 - ESLint, Prettier e CI no GitHub.
 - **Terminal de verdade** (PTY + xterm.js) com abas e `/doctor`; **MCP remoto por HTTP** com tela de servidores; **download de modelos** do Hugging Face com progresso.
 - **Modelo local**: `node-llama-cpp` 3.22.4; contexto calculado conforme o modelo e a memória (4096 a 32768); formato de ferramentas XML do Qwen4 (pelo template publicado; **não testado com o modelo real**, que não foi baixado por não caber nesta máquina).
@@ -112,6 +117,17 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
 - Terminal: o PTY vem do pacote `@lydell/node-pty` (binários prontos para Windows x64 neste ambiente); macOS e Linux não foram testados. Sem sandbox.
 - Download de modelos: só repositórios públicos do Hugging Face; testado contra um servidor local imitando a API, não com um download real de vários GB.
 - Modelos MoE grandes (ex.: Qwen4-35B-A3B, 33 GB em Q4) só cabem na RAM se houver memória suficiente: com 16 GB eles leem do disco e ficam muito lentos. Se o llama.cpp embutido reconhece a arquitetura `qwen4exp` ainda não foi verificado.
+- Release 1.0.4 **não feita**: `package.json` ainda está em 1.0.3, o instalador não foi reconstruído com o `@lydell/node-pty` e nada foi enviado ao GitHub desde o commit `882dc5e` (os commits `4d32be4` e `15aa34a` estão só locais).
+
+### Próximos passos sugeridos
+
+1. **Fechar a 1.0.4**: subir a versão, reconstruir o instalador e conferir que o terminal PTY e o node-llama-cpp 3.22 funcionam no app instalado; só então push e release.
+2. **Passo 2**: rodar o CI no GitHub pela primeira vez e aplicar o Prettier; depois, testes E2E da interface.
+3. **Passo 25**: OAuth para MCP remoto, recursos e prompts MCP.
+4. **Passo 13**: embeddings e OCR.
+5. **Passo 9**: colar imagens e ditado.
+6. **Passo 15B (Modo Proativo)**: o de maior efeito no dia a dia com modelos locais pequenos; começar pelo detector de resposta vazia e pelo ciclo com conferência real, medindo com e sem o modo.
+7. **Passo 7B (Modo Strata)**: começar por diagnóstico de hardware, conselheiro e conexão testada contra servidor imitado; a validação com o Strata real depende de máquina com NVIDIA, AMD ou Apple.
 
 ---
 ## Fase 0 — Fundação (passos 1–4)
@@ -191,7 +207,40 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
   - Seletor de modelo com selo local ou nuvem e capacidades (F002, UI-020).
   - Baixar modelo do Ollama com progresso real; remover modelo.
 - **Aceite:** baixar um modelo pequeno mostra progresso e aparece na lista; chave inválida gera erro claro.
+- **Estado (2026-12-06):** *remover modelo* **feito**: Configurações > Modelos lista os `.gguf` instalados com tamanho e botão Remover com confirmação (`GET/DELETE /api/local-models`; só nome simples de `.gguf`, descarrega o modelo da memória antes; teste automatizado, interface vista no navegador do app; a remoção em si só foi exercitada no teste, não em um modelo real do usuário). Download do Hugging Face já estava feito; o do Ollama continua pendente.
 - **Tamanho:** M.
+
+### Passo 7B — Modo Strata (extensão do passo 7; fora dos 30 passos e das 126 funções originais)
+- **Estado (2026-12-06): parcial.** Feitos (`server/strata.ts`, `src/components/StrataPanel.tsx`, 6 testes com servidor simulado): aba **Modo Strata** com interruptor (cria/desliga o provedor "Strata (local)", OpenAI-compatível, só endereço local); **diagnóstico** compatível / experimental / não compatível com o motivo (nesta máquina, Intel Iris Xe: **não compatível**, visto na interface); **"o que cabe"** como *estimativa do Zenith* por tamanho de modelo (≈ 0,6 GB por bilhão de parâmetros Q4 + 1,5 GB), **não** o catálogo fechado do Strata, que não foi copiado; **detecção** do servidor por `/v1/models`. **Faltam:** instalação guiada com comando confirmado, `strata launch --plan/--status/--stop`, botão Testar com chamada de ferramenta, métricas, janela de contexto do servidor e perfis de memória do motor embutido. **Não verificado contra um Strata real** (a máquina não é elegível): o formato de `/v1/models` e a lista de hardware seguem o README lido, não uma execução.
+- **Objetivo:** levar ao Zenith o resultado que o projeto [Strata](https://github.com/Niko1221/Strata) promete: **modelos grandes rodando bem em hardware de consumo**, com instalação simples e sem conta. O Zenith **não embute nem reescreve o motor do Strata**; ele **detecta, orienta, conecta e controla** um Strata instalado, e aplica ao motor próprio só o que for possível medir.
+- **O que o Strata é (lido no README e nos guias, versão 0.2.28, licença MIT, em 2026-12-06; nada foi instalado, executado nem medido por nós):**
+  - Motor de inferência próprio (C++/ggml) para modelos **MoE**: a placa de vídeo guarda atenção, roteadores e um cache dos especialistas mais usados; a **RAM guarda todos os especialistas** e a CPU calcula os que não estão na placa, ao mesmo tempo; o **SSD** guarda uma tabela grande lida por linhas.
+  - **Decodificação especulativa** (camada MTP do próprio modelo, DFlash2, busca no prompt): o projeto afirma resposta 1,6 a 1,8 vez mais rápida com a mesma qualidade. Leitura de prompts longos em blocos de até 8192 tokens e reaproveitamento da conversa.
+  - **Instalação por um clique** por sistema (Windows, Linux, Mac) e **Terminal** (`strata launch`, `--plan`, `--status`, `--stop`, `--output json`), com o motor certo baixado para a placa e assinatura conferida.
+  - **Servidor local** compatível com as APIs da OpenAI e da Anthropic, por padrão em `http://127.0.0.1:8080`, só neste computador, com chave de API opcional; `strata connect` configura apps de código.
+  - **Hardware suportado:** NVIDIA GeForce RTX 20 a 50, AMD Radeon RX 7700/7800/7900 e 9060/9070 (RX 6800/6900 experimental), Intel Arc **só no Linux**, Apple Silicon (M1 em diante, macOS 15+), Ryzen AI Max e DGX Spark. **Gráficos integrados Intel e PC sem placa dedicada não estão na lista.**
+  - **Catálogo próprio e fechado** de modelos: Qwen4-35B-A3B (pacotes de 11,5, 22,6 e 28,1 GB), Qwen3.8-Flash-Next, Tencent Hy4-Flash, Qwen3.6-35B-A3B/Ornith e Inkling 2 Mini. Variações dos modelos suportados entram por `--model-path`; **não roda qualquer GGUF**.
+- **Entregáveis (adaptação ao Zenith):**
+  1. **Aba "Modo Strata" em Configurações**, com interruptor. Desligado, nada muda e nada é detectado.
+  2. **Diagnóstico de hardware** (fabricante e modelo da GPU, VRAM, RAM, disco livre, sistema), reaproveitando `machineFit` e o `/doctor`, com veredito **compatível / experimental / não compatível** conforme a tabela de hardware do Strata e o motivo em palavras simples.
+  3. **Conselheiro "o que cabe"**: tabela de pacotes (modelo, tamanho, RAM + VRAM necessárias) guardada em um JSON versionado, com data e fonte, e marcação **cabe / apertado / não cabe** para esta máquina. Só avisa, nunca bloqueia. Atualização manual: o app não baixa o catálogo sozinho.
+  4. **Instalação guiada**: abre a página oficial de releases e mostra o comando oficial de uma linha. **O Zenith não baixa nem executa o instalador por conta própria**; o comando só roda no terminal do Zenith se o usuário clicar e confirmar vendo o texto exato (o próprio projeto discute o risco de instalador por pipe).
+  5. **Conexão**: procura um servidor Strata (`127.0.0.1:8080/v1/models` e, se `strata` estiver no PATH, `strata launch --status --output json`); cria o provedor **"Strata (local)"** do tipo OpenAI-compatível, com a chave no cofre; lista os modelos; botão **Testar** (um prompt e uma chamada de ferramenta, como o `strata connect --check`); mostra modelo carregado, contexto e velocidade lendo `/metrics` quando houver.
+  6. **Controle opcional** (com confirmação): `strata launch --plan` para mostrar o que seria baixado, depois `--yes --no-tui`; `--stop` para liberar a memória. Nunca reinicia um modelo em uso sem perguntar.
+  7. **Contexto**: com o provedor Strata, a janela da barra de contexto passa a ser a do servidor (a que foi escolhida no `launch`), não os 128 mil padrão da nuvem.
+  8. **Perfil de memória do motor embutido** (Equilibrado, Economia, Máximo contexto), mapeado só para o que o node-llama-cpp 3.22 expõe e foi conferido nos tipos da biblioteca: `useMmap`, `flashAttention`, quantização do cache KV (`experimentalKvCacheKeyType/ValueType`, experimental), camadas na GPU e contexto automático. **Fica de fora** o que só o motor do Strata faz (especialistas MoE no cache da GPU, MTP, DFlash2): o node-llama-cpp não oferece essas opções. Cada perfil só é anunciado com medida (tokens por segundo e memória) numa máquina real.
+- **Aceite:**
+  - Em máquina sem GPU suportada, como a de desenvolvimento (Intel Iris Xe, 15,8 GB de RAM), a aba mostra **não compatível** com o motivo e o resto do app funciona igual (teste automatizado).
+  - Com um servidor local de teste que imita as APIs na porta do Strata (como já se faz com MCP e downloads), o modo detecta, cria o provedor, conversa com streaming e executa uma chamada de ferramenta; desligar o modo remove o provedor criado e não deixa processo nem arquivo.
+  - O conselheiro marca corretamente cabe/apertado/não cabe em casos de teste (6 GB de VRAM, 12 GB, Mac de 16 GB, PC sem GPU).
+  - **Com o Strata real, em NVIDIA, AMD ou Apple: não verificável nesta máquina.** Vira pendência para quem tiver o hardware; nenhum ganho de velocidade ou de memória é afirmado sem medida.
+- **Limites e riscos declarados:**
+  - O Strata é um projeto de terceiros em evolução rápida (0.2.x): a linha de comando pode mudar. O Zenith usa só a API HTTP `/v1` e a saída `--output json`, atrás de um adaptador fino, com versão mínima testada registrada.
+  - As promessas de velocidade e de "qualquer hardware" são do projeto; o próprio README restringe às placas listadas. O Zenith não as repete como suas.
+  - O catálogo é fechado e os modelos têm licenças próprias; o JSON do conselheiro cita a origem e o Strata (MIT) nos créditos.
+  - Segurança: o servidor do Strata escuta só em `127.0.0.1` por padrão. O Zenith não abre acesso à rede nem a túneis; se o endereço configurado não for local, exige `https` ou avisa e pede chave.
+  - Esta máquina de desenvolvimento não é elegível, então a parte de controle (item 6) só terá teste contra servidor imitado.
+- **Tamanho:** M (itens 1 a 7); P e exploratório (item 8).
 
 ### Passo 8 — Parâmetros, contagem de tokens e estilos
 - **Objetivo:** controle fino da geração e do formato das respostas.
@@ -231,6 +280,7 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
   - Retomar sessões anteriores (F078, UI-046).
   - Barra lateral agrupada por data (UI-001).
 - **Aceite:** busca encontra palavra em mensagem de três meses atrás em menos de 300 ms com 10 mil mensagens.
+- **Estado (2026-12-06):** *arquivar* **feito**: coluna `archived`, `PATCH /api/conversations/:id`, item Arquivar/Desarquivar no menu da conversa e grupo recolhido "Arquivadas (n)" na barra lateral (teste de persistência e interface vistos no navegador do app). A busca global não foi mexida: ainda inclui conversas arquivadas.
 - **Tamanho:** M.
 
 ### Passo 11 — Ramificação, exportação e compartilhamento local
@@ -293,6 +343,44 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
   - Suíte de avaliação de chamadas de ferramenta com tarefas fixas, para comparar modelos locais.
 - **Aceite:** tarefa de três passos conclui; modelo sem ferramentas nativas conclui pelo fallback; `zenith -p` roda em CI sem interface; relatório de avaliação gera tabela por modelo.
 - **Tamanho:** G+.
+
+### Passo 15B — Modo Proativo (extensão do passo 15; fora dos 30 passos e das 126 funções originais)
+- **Estado (2026-12-06): parcial, funcionando com modelo simulado.** Feitos (`server/proactive.ts`, laço em `server/agent.ts`, 9 testes): ligado por padrão, intensidade Leve/Normal/Intensa e orçamento de rodadas em Configurações > Agente, `/proativo` e `/direto`; detector de resposta vazia, eco do pedido, curta demais e "pronto" sem ferramenta; conferência real de arquivos gravados (existe e não está vazio); rodada de conferência com a marca de confirmação; parada com aviso ao esgotar o orçamento; pedido de conversa responde direto. **Lista de metas inline no chat**, um círculo por meta (concluída, em andamento, a fazer), a partir da ferramenta `update_tasks` (vista no navegador com uma conversa de demonstração). **Faltam:** exigir/gerar a lista de metas automaticamente, verificadores de testes/tsc/build, revisor por subagente, estimativa de custo, e **medir com e sem o modo num modelo real** (Qwen3-8B), exigência do aceite. Não testado com modelo real.
+- **Objetivo:** fazer o modelo **trabalhar de verdade**, em vez de responder uma vez e parar. Modelos locais pequenos tendem a dar respostas curtas, repetir o pedido como se fosse a solução ou declarar "pronto" sem ter feito. O modo proativo obriga o ciclo **planejar, executar, conferir, decidir se está bom, continuar ou encerrar**, até o resultado passar numa conferência real ou o orçamento acabar. **Vem ligado por padrão**, com interruptor em Configurações (Agente) e por conversa.
+- **Por que é função do app e não skill:** uma skill é só texto que o modelo lê; quem decide parar é o próprio modelo. Hoje o loop em `server/agent.ts` termina assim que a resposta vem sem chamada de ferramenta (`if (result.toolCalls.length === 0) break`), e o app fica esperando um novo prompt. Num modelo pequeno, isso acontece logo na primeira resposta. Só o **orquestrador do app** consegue impedir a parada, injetar a conferência e medir o progresso. Uma skill pode complementar (estilo e critérios por tipo de tarefa), mas não substitui o controle do loop.
+- **Como funciona (ciclo):**
+  1. **Plano visível:** antes de agir, o modelo monta a lista de metas na ordem do trabalho, com um círculo por meta (a ferramenta `update_tasks` e o painel Tarefas já existem). Uma meta por vez fica em andamento; ao concluir, ela é marcada e a próxima começa. O app **exige** essa lista em pedidos de várias etapas e a gera a partir do pedido se o modelo não gerar.
+  2. **Executar uma meta** com as ferramentas normais, sob o modo de permissão da conversa (o modo proativo não afrouxa permissões).
+  3. **Conferir de verdade:** o app roda a verificação adequada à meta, quando existir: testes, `tsc`/lint, build, abrir o arquivo gerado e checar se existe e não está vazio, comparar a resposta com o pedido. Resultado real (saída de comando), não opinião do modelo.
+  4. **Avaliar:** um passo de avaliação (o mesmo modelo, com um prompt curto e estrito, ou um subagente "revisor") responde se a meta está cumprida, o que falta e se é só repetição do pedido. Critérios objetivos de rejeição: resposta que reproduz o pedido, resposta mais curta que o mínimo pedido, meta marcada como feita sem ferramenta executada, erro na conferência.
+  5. **Decidir:** se está bom, marca a meta e segue; se não, **volta ao passo 2** com o motivo da rejeição como instrução; se travou, tenta outra abordagem e, passado o limite, **para e explica o que falta**, em vez de fingir que terminou.
+  6. **Fechar:** ao concluir todas as metas, o app pede uma conferência final do conjunto e só então entrega a resposta, com resumo do que foi feito e do que **não** foi verificado.
+- **Controles e limites (evitar loop infinito e gasto):**
+  - Orçamento por pedido: máximo de rodadas de melhoria por meta (padrão 3), de passos totais e de tokens; botão **Parar** continua interrompendo na hora.
+  - Intensidade: **Leve** (só impede parar na primeira resposta vazia ou repetida), **Normal** (plano, conferência e uma rodada de melhoria; padrão) e **Intensa** (revisão por subagente e várias rodadas).
+  - Perguntas simples e conversa **não** entram no ciclo: o app só ativa o plano quando o pedido pede trabalho (criar, corrigir, analisar, pesquisar), para não transformar "oi" em seis passos. O usuário pode forçar com `/proativo` ou desligar com `/direto`.
+  - Em modelo local lento (CPU), o app mostra a estimativa de rodadas e deixa escolher Leve; a nuvem paga mostra o custo extra estimado antes de rodar na intensidade Intensa.
+  - Registra no painel cada decisão ("meta 2 rejeitada: teste falhou, tentando de novo"), para o usuário ver por que continuou.
+  - Em Subagentes, o ciclo vale para o subagente também, com o mesmo orçamento.
+- **Entregáveis:**
+  - Orquestrador do ciclo no núcleo (`server/agent.ts` ou módulo próprio `server/proactive.ts`), com estado por conversa e eventos para a interface.
+  - Detector de resposta vazia: repetição do pedido, resposta curta demais, "pronto" sem ação.
+  - Verificadores plugáveis (testes, tipos, lint, build, arquivo existe) escolhidos pelo tipo de projeto; hooks do passo 24 podem acrescentar os seus.
+  - Lista de metas com círculo por item, no chat e no painel Tarefas, com o estado de cada rodada (executando, conferindo, refazendo).
+  - Configuração: interruptor geral (**ligado por padrão**), intensidade, orçamento, e os comandos `/proativo` e `/direto`.
+  - Prompts do plano, da avaliação e da conferência final, escritos para modelos pequenos (curtos, com formato de saída fixo e validação do JSON de volta).
+- **Aceite:**
+  - Teste automatizado com modelo simulado que responde só repetindo o pedido: o ciclo rejeita, reenvia com o motivo e, no fim, para com a explicação do que faltou (não conclui falsamente).
+  - Teste com modelo simulado que melhora na segunda rodada: a meta é aceita só depois da conferência real passar.
+  - Pedido de várias etapas gera a lista de metas, conclui uma por vez e entrega a conferência final; "oi" e perguntas curtas respondem direto, sem plano.
+  - O orçamento e o botão Parar interrompem o ciclo; nenhuma ação sai do modo de permissão da conversa.
+  - Medição em modelo local pequeno (Qwen3-8B) numa tarefa de referência, **com e sem** o modo, comparando o resultado e o tempo; só se afirma melhora com a medida feita.
+- **Limites e riscos declarados:**
+  - O avaliador é o mesmo modelo pequeno: pode aprovar o que está ruim ou rejeitar o que está bom. Por isso a conferência por **ferramentas reais** (teste, build, arquivo) pesa mais que a opinião do modelo, e o orçamento corta o que não converge.
+  - Mais rodadas custam tempo e, na nuvem, dinheiro; em CPU o ciclo pode multiplicar o tempo por 3 a 5. O padrão **Normal** equilibra isso, e o aviso de estimativa aparece antes.
+  - Modelo muito fraco pode não conseguir seguir o formato do plano; o app tem reserva (gerar as metas a partir do pedido) e desliga o ciclo naquela conversa se a saída for inválida duas vezes, avisando o usuário.
+  - Não há como garantir qualidade: o modo reduz respostas vazias e paradas cedo demais; não faz um modelo fraco virar um modelo forte.
+- **Tamanho:** G.
 
 ### Passo 16 — Permissões, modos e auditoria local
 - **Objetivo:** nada sensível acontece sem consentimento visível e registrado.
@@ -478,10 +566,10 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
 | Fase | Passos | Resultado ao final da fase |
 |---|---|---|
 | 0 Fundação | 1–4 | App com janela, tema, idioma, dados locais e cofre |
-| 1 Modelos | 5–8 | Modelos locais e de nuvem com API completa |
+| 1 Modelos | 5–8 (+ 7B Modo Strata, extensão) | Modelos locais e de nuvem com API completa |
 | 2 Chat | 9–11 | Chat completo com voz, histórico, ramificação e exportação |
 | 3 Projetos e artifacts | 12–14 | Projetos, base de conhecimento, reuniões e artifacts |
-| 4 Agente | 15–18 | Agente com permissões, arquivos, terminal e sandbox |
+| 4 Agente | 15–18 (+ 15B Modo Proativo, extensão) | Agente com permissões, arquivos, terminal e sandbox |
 | 5 Código e IDE | 19–21 | Editor, LSP, git, extensões de IDE e subagentes |
 | 6 Extensibilidade | 22–25 | Skills, plugins, marketplace, hooks, MCP e conectores |
 | 7 Pesquisa e dados | 26–27 | Pesquisa com fontes, sessões proativas e análise de dados |
@@ -522,7 +610,7 @@ Legenda: **feito**, **parcial** (o que falta está na coluna da direita), **não
 | 29 | F057, F058, F059, F060 |
 | 30 | F082, F089 |
 
-Todas as 126 funções ativas do documento 01 aparecem exatamente uma vez nesta tabela.
+Todas as 126 funções ativas do documento 01 aparecem exatamente uma vez nesta tabela. Os passos 7B (Modo Strata) e 15B (Modo Proativo) são **extensões sem ID de função**: não alteram esta contagem.
 
 ## Pós-1.0
 

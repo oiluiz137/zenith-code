@@ -38,6 +38,7 @@ for (const sql of [
   "ALTER TABLE conversations ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'",
   "ALTER TABLE conversations ADD COLUMN folder TEXT",
   "ALTER TABLE conversations ADD COLUMN style TEXT",
+  "ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
 ]) {
   try {
     db.exec(sql);
@@ -68,7 +69,8 @@ export function createConversation(title = "Nova conversa", kind: SessionKind = 
   return { id, title, pinned: false, kind, folder, createdAt: now, updatedAt: now };
 }
 
-export function updateConversation(id: string, patch: { title?: string; pinned?: boolean; folder?: string | null; style?: string | null }): void {
+export function updateConversation(id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; folder?: string | null; style?: string | null }): void {
+  if (patch.archived !== undefined) db.prepare("UPDATE conversations SET archived = ? WHERE id = ?").run(patch.archived ? 1 : 0, id);
   if (patch.style !== undefined) db.prepare("UPDATE conversations SET style = ? WHERE id = ?").run(patch.style, id);
   if (patch.title !== undefined) db.prepare("UPDATE conversations SET title = ? WHERE id = ?").run(patch.title, id);
   if (patch.pinned !== undefined) db.prepare("UPDATE conversations SET pinned = ? WHERE id = ?").run(patch.pinned ? 1 : 0, id);
@@ -388,6 +390,9 @@ export function getSettings(): Settings {
     reasoning: false,
     contextWindow: 128000,
     autoCompact: true,
+    proactive: true,
+    proactiveLevel: "normal",
+    proactiveRounds: 3,
   };
   const saved = getKv<Partial<Settings>>("settings", {});
   const merged = { ...defaults, ...saved };
@@ -409,6 +414,7 @@ function toConversation(r: any): Conversation {
     id: r.id,
     title: r.title,
     pinned: !!r.pinned,
+    archived: !!r.archived,
     projectId: r.project_id ?? null,
     kind: (r.kind ?? "chat") as SessionKind,
     folder: r.folder ?? null,

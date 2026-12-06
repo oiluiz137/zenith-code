@@ -22,7 +22,8 @@ import { resolvePermission, type Decision } from "./permissions.ts";
 import { resolveInside, runCommand } from "./tools.ts";
 import fsSync from "node:fs";
 import { listHooks } from "./hooks.ts";
-import { runtimeInfo, listLocalModels } from "./native.ts";
+import { runtimeInfo, listLocalModels, listLocalModelsDetailed, removeLocalModel, gpuInfo } from "./native.ts";
+import { strataStatus, setStrataMode } from "./strata.ts";
 import { parseModelSource, listGguf, machineFit, listDownloads, startDownload, cancelDownload, clearFinished } from "./downloads.ts";
 import { ensureServers, reloadServers, mcpStatus, mcpConfigForUi, mergeMasked, saveProjectServer, deleteProjectServer, readProjectConfig, type ServerConfig } from "./mcp.ts";
 import { pickFolder, gitStatus, gitDiff, startJob, listJobs, stopJob } from "./workspace.ts";
@@ -121,7 +122,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (method === "GET") return send(res, 200, { conversation: conv, messages: listMessages(id) });
     if (method === "PATCH") {
       const body = await readBody(req);
-      updateConversation(id, { title: body.title, pinned: body.pinned, folder: body.folder !== undefined ? body.folder || null : undefined, style: body.style !== undefined ? (isStyle(body.style) ? body.style : null) : undefined });
+      updateConversation(id, { title: body.title, pinned: body.pinned, archived: typeof body.archived === "boolean" ? body.archived : undefined, folder: body.folder !== undefined ? body.folder || null : undefined, style: body.style !== undefined ? (isStyle(body.style) ? body.style : null) : undefined });
       if (body.projectId !== undefined) setConversationProject(id, body.projectId || null);
       return send(res, 200, getConversation(id));
     }
@@ -237,6 +238,28 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   }
   const dlMatch = /^\/api\/model-downloads\/([^/]+)$/.exec(p);
   if (dlMatch && method === "DELETE") return send(res, 200, { ok: cancelDownload(dlMatch[1], url.searchParams.get("discard") === "1") });
+
+  // Modo Strata: diagnóstico de hardware, "o que cabe", detecção do servidor e ligar/desligar o provedor.
+  if (p === "/api/strata") {
+    if (method === "GET") {
+      const gpu = await gpuInfo().catch(() => ({ type: false as const, names: [] as string[], vramBytes: 0 }));
+      return send(res, 200, await strataStatus(getSettings(), { gpuTypeNames: gpu.names, vramBytes: gpu.vramBytes, freeDiskBytes: machineFit().freeDiskGb * 1024 ** 3 }));
+    }
+    if (method === "POST") {
+      const body = await readBody(req);
+      const r = setStrataMode(getSettings(), !!body.enabled, typeof body.baseUrl === "string" ? body.baseUrl : undefined);
+      if (r.error) return send(res, 400, { error: r.error });
+      saveSettings(r.settings);
+      return send(res, 200, { ok: true });
+    }
+  }
+  // Modelos locais instalados: listar com tamanho e remover (apaga o .gguf de models/).
+  if (method === "GET" && p === "/api/local-models") return send(res, 200, listLocalModelsDetailed());
+  const lmMatch = /^\/api\/local-models\/([^/]+)$/.exec(p);
+  if (lmMatch && method === "DELETE") {
+    const r = await removeLocalModel(decodeURIComponent(lmMatch[1]));
+    return send(res, r.ok ? 200 : 400, r);
+  }
 
   if (p === "/api/skills-disabled") {
     if (method === "GET") return send(res, 200, getKv<string[]>("disabledSkills", []));

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type DownloadJob, type ModelInspection } from "../api";
+import { askConfirm } from "./Dialogs";
 
 const gb = (b: number) => (b / 1024 ** 3).toFixed(b >= 1024 ** 3 ? 1 : 2) + " GB";
 const mbps = (b: number) => (b / 1024 ** 2).toFixed(1) + " MB/s";
@@ -17,6 +18,22 @@ export function ModelDownloads({ onFinished }: { onFinished?: () => void }) {
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const done = useRef(new Set<string>());
+  const [installed, setInstalled] = useState<{ name: string; size: number; loaded: boolean }[]>([]);
+  const loadInstalled = () => api.localModels().then(setInstalled).catch(() => undefined);
+  useEffect(() => { void loadInstalled(); }, [jobs.filter((j) => j.status === "done").length]);
+
+  async function remove(m: { name: string; size: number; loaded: boolean }) {
+    const ok = await askConfirm({ title: "Remover modelo", message: `Apagar "${m.name}" (${gb(m.size)}) do disco? Para usar de novo será preciso baixar outra vez.${m.loaded ? " Ele está carregado na memória e será descarregado." : ""}`, confirm: "Apagar", danger: true });
+    if (!ok) return;
+    try {
+      await api.removeLocalModel(m.name);
+      setMsg({ ok: true, text: `Modelo removido: ${m.name}` });
+      onFinished?.();
+    } catch (e) {
+      setMsg({ ok: false, text: (e as Error).message });
+    }
+    void loadInstalled();
+  }
 
   // Acompanha os downloads: a cada segundo enquanto houver algum em andamento.
   useEffect(() => {
@@ -73,6 +90,23 @@ export function ModelDownloads({ onFinished }: { onFinished?: () => void }) {
         <button className="btn" onClick={() => void inspect()} disabled={busy || !source.trim()}>{busy ? "Buscando…" : "Buscar arquivos"}</button>
       </div>
       {msg && <div className={`banner ${msg.ok ? "info" : "danger"}`} role="status">{msg.text}</div>}
+
+      {installed.length > 0 && (
+        <>
+          <p className="muted small">Instalados em models/ ({installed.length})</p>
+          <div className="row-list">
+            {installed.map((m) => (
+              <div key={m.name} className="row">
+                <div className="grow">
+                  <div className="row-title ellipsis" title={m.name}>{m.name}</div>
+                  <small>{gb(m.size)}{m.loaded ? " · carregado na memória" : ""}</small>
+                </div>
+                <button className="btn sm danger" onClick={() => void remove(m)} aria-label={`Remover ${m.name}`}>Remover</button>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
 
       {found && found.files.length > 0 && (
         <>

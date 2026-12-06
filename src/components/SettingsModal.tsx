@@ -6,12 +6,14 @@ import { MODE_LABELS } from "./Composer";
 import { PluginsPanel } from "./PluginsPanel";
 import { McpPanel } from "./McpPanel";
 import { ModelDownloads } from "./ModelDownloads";
+import { StrataPanel } from "./StrataPanel";
 
-export type Tab = "geral" | "modelos" | "agente" | "memoria" | "skills" | "plugins" | "mcp" | "web" | "aparencia" | "idioma" | "atalhos" | "voz" | "dados" | "sobre";
+export type Tab = "geral" | "modelos" | "strata" | "agente" | "memoria" | "skills" | "plugins" | "mcp" | "web" | "aparencia" | "idioma" | "atalhos" | "voz" | "dados" | "sobre";
 
 const TABS: { id: Tab; label: string; icon: IconName }[] = [
   { id: "geral", label: "Geral", icon: "settings" },
   { id: "modelos", label: "Modelos e provedores", icon: "cube" },
+  { id: "strata", label: "Modo Strata", icon: "server" },
   { id: "agente", label: "Agente e permissões", icon: "shield" },
   { id: "memoria", label: "Memória", icon: "book" },
   { id: "skills", label: "Skills", icon: "spark" },
@@ -137,6 +139,9 @@ export function SettingsModal({ settings, skills, hooks, theme, onTheme, onSaved
         reasoning: draft.reasoning,
         contextWindow: draft.contextWindow,
         autoCompact: draft.autoCompact,
+        proactive: draft.proactive,
+        proactiveLevel: draft.proactiveLevel,
+        proactiveRounds: draft.proactiveRounds,
         alwaysAllow: draft.alwaysAllow,
       });
       if (memory !== memoryLoaded) {
@@ -281,6 +286,28 @@ export function SettingsModal({ settings, skills, hooks, theme, onTheme, onSaved
                   </div>
                 ))}
               </div>
+              <h3>Modo proativo</h3>
+              <div className="row-list">
+                <div>
+                  <div className="grow"><div className="row-title">Trabalhar de verdade (ligado por padrão)</div><small>Em pedidos de trabalho (criar, corrigir, analisar...), o agente não para na primeira resposta: faz uma lista de metas, usa as ferramentas, rejeita respostas vazias, que só repetem o pedido ou dizem “pronto” sem ter feito, e confere o resultado antes de encerrar. Perguntas e conversa respondem direto. Na conversa, use /direto para desligar e /proativo para ligar.</small></div>
+                  <button className={`switch ${draft.proactive !== false ? "on" : ""}`} onClick={() => setDraft({ ...draft, proactive: draft.proactive === false })} role="switch" aria-checked={draft.proactive !== false} aria-label="Modo proativo" />
+                </div>
+              </div>
+              {draft.proactive !== false && (
+                <div className="grid2">
+                  <label className="field"><span>Intensidade</span>
+                    <select value={draft.proactiveLevel ?? "normal"} onChange={(e) => setDraft({ ...draft, proactiveLevel: e.target.value as Settings["proactiveLevel"] })}>
+                      <option value="leve">Leve: só impede a resposta vazia ou repetida</option>
+                      <option value="normal">Normal: também confere o resultado uma vez</option>
+                      <option value="intensa">Intensa: confere até duas vezes, com rigor</option>
+                    </select>
+                  </label>
+                  <label className="field"><span>Rodadas extras por pedido</span>
+                    <input type="number" min={0} max={8} value={draft.proactiveRounds ?? 3} onChange={(e) => setDraft({ ...draft, proactiveRounds: Math.min(8, Math.max(0, Number(e.target.value) || 0)) })} />
+                    <small>Cada rodada extra custa tempo (no modelo local, vários minutos) e, na nuvem, tokens.</small>
+                  </label>
+                </div>
+              )}
               <h3>Sempre permitir</h3>
               {draft.alwaysAllow.length === 0 ? <p className="hint">Nenhuma regra. Elas aparecem quando você escolhe “Sempre permitir” num pedido de aprovação.</p> : (
                 <div className="row-list">
@@ -371,6 +398,18 @@ export function SettingsModal({ settings, skills, hooks, theme, onTheme, onSaved
           )}
 
           {tab === "mcp" && <McpPanel />}
+
+          {tab === "strata" && (
+            <StrataPanel
+              onChanged={() => {
+                // O servidor alterou a lista de provedores: traz a versão nova para o rascunho, senão o Salvar a apagaria.
+                void api.bootstrap().then((b) => {
+                  setDraft((d) => ({ ...d, providers: b.settings.providers }));
+                  onSaved({ ...settings, providers: b.settings.providers });
+                });
+              }}
+            />
+          )}
 
           {tab === "web" && (
             <label className="field"><span>Busca por SearXNG (opcional)</span>

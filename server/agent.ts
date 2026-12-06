@@ -17,6 +17,7 @@ import { runHooks } from "./hooks.ts";
 import { callMcpTool, ensureServers, mcpTools, mcpInstructions } from "./mcp.ts";
 import { contextBreakdown, type ContextParts, type ContextBreakdown } from "./workspace.ts";
 import { doctorReport } from "./doctor.ts";
+import { proactiveConfig, wantsWork, assessReply, verifyWrites, rejectionMessage, reviewMessage, PROACTIVE_SYSTEM, CONFIRMED_MARK } from "./proactive.ts";
 import { activeContextSize, countTokens, stripThinking } from "./native.ts";
 import { revealSecret } from "./secrets.ts";
 
@@ -188,6 +189,20 @@ export async function runTurn(p: TurnParams): Promise<void> {
       return;
     }
 
+    // /proativo e /direto: ligam ou desligam o modo proativo só nesta conversa (vence o interruptor das configurações).
+    if (userText.trim() === "/proativo" || userText.trim() === "/direto") {
+      appendMessage(p.conversationId, { role: "user", content: p.text });
+      const on = userText.trim() === "/proativo";
+      setKv(`proactive:${p.conversationId}`, on ? "on" : "off");
+      const reply = on
+        ? "Modo proativo **ligado** nesta conversa: em pedidos de trabalho, o agente continua até o resultado passar na conferência (ou o orçamento de rodadas acabar)."
+        : "Modo proativo **desligado** nesta conversa: o agente responde direto, como antes. Use `/proativo` para ligar de novo.";
+      appendMessage(p.conversationId, { role: "assistant", content: reply });
+      p.emit({ type: "delta", text: reply });
+      p.emit({ type: "done" });
+      return;
+    }
+
     // /agents: lista os subagentes disponíveis (definidos em .zenith/agents/*.md e os que vêm com o app).
     if (userText.trim() === "/agents") {
       appendMessage(p.conversationId, { role: "user", content: p.text });
@@ -286,9 +301,19 @@ export async function runTurn(p: TurnParams): Promise<void> {
     const mcpNotes = flags.mcp ? mcpInstructions() : "";
     if (mcpNotes) messages.splice(1, 0, { role: "system", content: `Instruções dos servidores MCP:\n${mcpNotes}` });
 
+    // Modo proativo: só em pedidos de trabalho (criar, corrigir, analisar...); perguntas e conversa respondem direto.
+    const pro = proactiveConfig(settings, getKv<"on" | "off" | null>(`proactive:${p.conversationId}`, null));
+    const proActive = pro.enabled && wantsWork(effectiveText);
+    if (proActive) messages.splice(1, 0, { role: "system", content: PROACTIVE_SYSTEM });
+    let proRounds = 0;
+    let proReviews = 0;
+    let toolsUsed = 0;
+    const written = new Set<string>();
+    const maxSteps = MAX_STEPS + (proActive ? pro.rounds * 4 : 0);
+
     const useThinking = !!settings.reasoning && provider?.kind === "native";
     p.delegate = (task, agent) => runSubagent(task, agents.find((a) => a.name === agent), mode, provider, model, settings, skills, flags, p);
-    for (let step = 0; step < MAX_STEPS; step++) {
+    for (let step = 0; step < maxSteps; step++) {
       if (p.signal.aborted) break;
       const result = await streamChat({
         provider,
@@ -314,7 +339,35 @@ export async function runTurn(p: TurnParams): Promise<void> {
       messages.push({ role: "assistant", content: result.content, toolCalls: result.toolCalls.length ? result.toolCalls : undefined });
       void stored;
 
-      if (result.toolCalls.length === 0) break;
+      if (result.toolCalls.length === 0) {
+        // Sem ferramenta o loop normalmente para. No modo proativo, antes de parar a resposta é julgada.
+        if (!proActive || p.signal.aborted) break;
+        const verdict = assessReply({ request: effectiveText, reply: result.content, toolsUsed });
+        const problem = verdict.ok ? verifyWrites(settings.workspace, written) : verdict.reason ?? null;
+        const confirmed = result.content.trim().startsWith(CONFIRMED_MARK);
+        if (problem) {
+          if (proRounds >= pro.rounds) {
+            p.emit({ type: "delta", text: `\n\n> Modo proativo: parei após ${pro.rounds} rodada(s) extra(s) e o resultado ainda tem um problema: ${problem}. Revise antes de usar.\n` });
+            break;
+          }
+          proRounds++;
+          p.emit({ type: "status", text: `Modo proativo: refazendo (${proRounds}/${pro.rounds})` });
+          p.emit({ type: "delta", text: `\n\n> Modo proativo: ${problem}. Continuando (rodada ${proRounds} de ${pro.rounds}).\n\n` });
+          messages.push({ role: "user", content: rejectionMessage(problem) });
+          continue;
+        }
+        // Resposta aceita pelo detector. Depois de trabalho real, o modelo confere o resultado contra o pedido.
+        const reviewsWanted = pro.level === "leve" ? 0 : pro.level === "intensa" ? 2 : 1;
+        if (!confirmed && toolsUsed > 0 && proReviews < reviewsWanted && proRounds < pro.rounds) {
+          proReviews++;
+          proRounds++;
+          p.emit({ type: "status", text: "Modo proativo: conferindo o resultado" });
+          messages.push({ role: "user", content: reviewMessage(effectiveText, pro.level) });
+          continue;
+        }
+        break;
+      }
+      toolsUsed += result.toolCalls.length;
 
       // Vários delegate_task no mesmo turno rodam em paralelo (equipe de subagentes); o resto segue em ordem.
       const parallel = new Map<string, Promise<{ ok: boolean; output: string }>>();
@@ -331,6 +384,7 @@ export async function runTurn(p: TurnParams): Promise<void> {
         if (!early) p.emit({ type: "tool_start", id: call.id, name: call.name, args: call.args });
         const out = await (early ?? handleToolCall(call.name, call.args, call.id, mode, settings, skills, p));
         p.emit({ type: "tool_result", id: call.id, name: call.name, ok: out.ok, output: out.output });
+        if (out.ok && (call.name === "write_file" || call.name === "edit_file") && typeof call.args.path === "string") written.add(call.args.path);
         appendMessage(p.conversationId, { role: "tool", content: out.output, toolCallId: call.id, toolName: call.name });
         messages.push({ role: "tool", content: out.output, toolCallId: call.id, toolName: call.name });
       }
